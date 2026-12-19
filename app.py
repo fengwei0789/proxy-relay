@@ -388,6 +388,7 @@ def build_content(links, cfg):
 MEDIA_MAX_BYTES = int(os.getenv("MEDIA_MAX_MB", "50")) * 1024 * 1024
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+VIDEO_RE = re.compile(r'<video[^>]+src="([^"]+)"')
 PHOTO_RE = re.compile(r"background-image:url\('(https?://[^']+)'\)")
 VIDEO_THUMB_RE = re.compile(r'tgme_widget_message_video_thumb"[^>]*background-image:url\(\'([^\']+)\'\)')
 TEXT_RE = re.compile(r'js-message_text[^>]*>(.*?)</div>', re.S)
