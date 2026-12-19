@@ -87,3 +87,9 @@ ghcr.io/fengwei0789/proxy-relay:latest
 ```bash
 docker compose build
 ```
+
+## Oracle Cloud / 端口冲突
+
+甲骨文服务器（8080 常被别的 bot 占着）部署说明见 [docs/oracle-部署.md](docs/oracle-部署.md)。
+
+要点：compose 已把宿主机端口改成 `8081:8080`；如果没有 GHCR 登录，直接 `git clone` 后 `docker compose up -d --build` 本地构建。

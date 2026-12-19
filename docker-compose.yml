@@ -1,11 +1,13 @@
 services:
   proxy-relay:
-    build: .
+    image: ghcr.io/fengwei0789/proxy-relay:latest
+    # 如需本地构建，把上面 image 行注释掉、改用下面这行：
+    # build: .
     container_name: tg-proxy-relay
     restart: unless-stopped
     env_file: .env
     ports:
-      - "8080:8080"
+      - "8081:8080"      # 宿主机 8081 -> 容器 8080（甲骨文 8080 已被旧 bot 占用）
     volumes:
       - ./data:/data
     logging:
