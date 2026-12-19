@@ -48,6 +48,9 @@ docker logs -f tg-proxy-relay
 
 - 若不想开 8081，也可以改 `.env` 里 `WEB_PORT` + compose 端口映射保持一致即可。
 
+> 说明：`docker-compose.yml` 里 `build: .` 表示"用当前目录的 Dockerfile 本地构建"，**不依赖任何仓库/镜像源**。所以不用管 GHCR 注册表，clone 下来直接 `docker compose up -d --build` 就能跑。
+> 如果哪天要拉 GHCR 镜像，把 `build: .` 注释掉、改用 `image: ghcr.io/fengwei0789/proxy-relay:latest` 即可。
+
 ## 三、打开后台
 
 ```

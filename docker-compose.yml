@@ -1,8 +1,9 @@
 services:
   proxy-relay:
-    image: ghcr.io/fengwei0789/proxy-relay:latest
-    # 如需本地构建，把上面 image 行注释掉、改用下面这行：
-    # build: .
+    # 方案 A：本地构建（不依赖任何镜像仓库，甲骨文服务器上直接 build）
+    build: .
+    # 方案 B：想拉 GHCR 镜像时，把 build 换成 image:
+    # image: ghcr.io/fengwei0789/proxy-relay:latest
     container_name: tg-proxy-relay
     restart: unless-stopped
     env_file: .env
