@@ -56,6 +56,7 @@ TASK_DEFAULTS = {
     "prefix_link": "",
     "dedupe": True,
     "max_links_per_msg": 0,
+    "forward_media": False,
 }
 
 
@@ -383,6 +384,92 @@ def build_content(links, cfg):
     return "\n".join(parts)
 
 
+# ---------------- 媒体(视频/图片)抓取 ----------------
+MEDIA_MAX_BYTES = int(os.getenv("MEDIA_MAX_MB", "50")) * 1024 * 1024
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+PHOTO_RE = re.compile(r"background-image:url\('(https?://[^']+)'\)")
+VIDEO_THUMB_RE = re.compile(r'tgme_widget_message_video_thumb"[^>]*background-image:url\(\'([^\']+)\'\)')
+TEXT_RE = re.compile(r'js-message_text[^>]*>(.*?)</div>', re.S)
+
+
+def _strip_tags(fragment):
+    txt = re.sub(r"<br\s*/?>", "\n", fragment or "")
+    txt = re.sub(r"<[^>]+>", "", txt)
+    return html.unescape(txt).strip()
+
+
+def parse_rich(page_html):
+    """解析出每条 post 的：链接 / 视频 / 图片 / 正文。"""
+    out = []
+    for b in re.split(r'(?=data-post=")', page_html):
+        m = POST_RE.search(b)
+        if not m:
+            continue
+        pid = int(m.group(2))
+        u = html.unescape(b)
+        links = list(dict.fromkeys(x for x in re.findall(r'href="(https?://t\.me/proxy\?[^"]+)"', u)))
+        videos = []
+        for v in VIDEO_RE.findall(u):
+            v = html.unescape(v)
+            if v not in videos:
+                videos.append(v)
+        photos = []
+        # 去掉视频缩略图，避免把视频封面当图片重复发
+        u_for_photo = VIDEO_THUMB_RE.sub("", u)
+        for ph in PHOTO_RE.findall(u_for_photo):
+            ph = html.unescape(ph)
+            if ph.startswith("//"):
+                ph = "https:" + ph
+            if ph not in photos:
+                photos.append(ph)
+        tm = TEXT_RE.search(u)
+        text = _strip_tags(tm.group(1)) if tm else ""
+        out.append({"pid": pid, "links": links, "videos": videos,
+                    "photos": photos, "text": text})
+    out.sort(key=lambda x: x["pid"])
+    return out
+
+
+def download_media(url, max_bytes=None):
+    """下载媒体到内存，超过 max_bytes 返回 None（不落盘）。"""
+    max_bytes = max_bytes or MEDIA_MAX_BYTES
+    r = requests.get(url, headers={"User-Agent": UA}, stream=True, timeout=60)
+    r.raise_for_status()
+    size = int(r.headers.get("content-length") or 0)
+    if size and size > max_bytes:
+        return None, size
+    buf = bytearray()
+    for chunk in r.iter_content(65536):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None, len(buf)
+    return bytes(buf), len(buf)
+
+
+def send_media(token, chat_id, url, caption, kind):
+    """下载后立即上传，内存里用完就丢，不占磁盘。"""
+    try:
+        data, size = download_media(url)
+    except Exception as e:
+        return False, f"下载失败: {e}"
+    if data is None:
+        return False, f"文件超过 {MEDIA_MAX_BYTES // 1048576}MB 上限，跳过({size} 字节)"
+    method = "sendVideo" if kind == "video" else "sendPhoto"
+    field = "video" if kind == "video" else "photo"
+    try:
+        files = {field: (f"media.{ 'mp4' if kind == 'video' else 'jpg' }", data)}
+        r = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                          data={"chat_id": chat_id, "caption": (caption or "")[:1024]},
+                          files=files, timeout=180)
+        j = r.json()
+        return bool(j.get("ok")), (j.get("description") or "ok")
+    except Exception as e:
+        return False, f"上传失败: {e}"
+    finally:
+        del data
+
+
 # ---------------- 轮询 ----------------
 class TaskRunner:
     def __init__(self, task_id):
@@ -433,36 +520,56 @@ class TaskRunner:
             self.last_error = "缺少 token/chat/source 配置"
             return
         page = fetch_page(source)
-        msgs = parse_messages(page)
-        if not msgs:
+        rich = parse_rich(page)
+        if not rich:
             return
         st = load_state()
         last_id = int((st.get(self.task_id) or {}).get("last_id") or 0)
         sent = load_sent()
         mine = sent.get(self.task_id) if isinstance(sent.get(self.task_id), dict) else {}
         changed = False
-        for pid, links in msgs:
+        for m in rich:
+            pid = m["pid"]
+            links = m["links"]
             if pid <= last_id:
-                continue
-            content = build_content(links, t)
-            if not content:
-                last_id = pid
                 continue
             if t.get("dedupe", True) and str(pid) in mine:
                 last_id = pid
                 continue
-            ok, info = send_message(token, chat_id, content)
-            if ok:
-                log.info("[%s] 已推送 post=%s (%d 链接)", self.task_id, pid, len(links))
+            sent_ok = False
+            # 媒体转发（视频/图片）+ 原文，纯媒体 post 也能发出去
+            if t.get("forward_media"):
+                media_list = [("video", v) for v in m["videos"]] + [("photo", ph) for ph in m["photos"]]
+                for kind, url in media_list[:4]:
+                    cap = m["text"] or ""
+                    ok, info = send_media(token, chat_id, url, cap, kind)
+                    if ok:
+                        sent_ok = True
+                        log.info("[%s] 已推送 %s post=%s", self.task_id, kind, pid)
+                    else:
+                        self.last_error = str(info)
+                        log.warning("[%s] %s 发送失败 post=%s: %s", self.task_id, kind, pid, info)
+            content = build_content(links, t)
+            if content:
+                ok, info = send_message(token, chat_id, content)
+                if ok:
+                    sent_ok = True
+                    log.info("[%s] 已推送 post=%s (%d 链接)", self.task_id, pid, len(links))
+                else:
+                    self.last_error = str(info)
+                    log.warning("[%s] 发送失败 post=%s: %s", self.task_id, pid, info)
+            if sent_ok:
                 mine[str(pid)] = int(time.time())
                 changed = True
                 last_id = pid
                 self.last_run = datetime.now().isoformat(timespec="seconds")
                 self.last_error = ""
             else:
-                self.last_error = str(info)
-                log.warning("[%s] 发送失败 post=%s: %s", self.task_id, pid, info)
-                break
+                # 无任何可用内容（无链接无媒体）→ 跳过这条
+                if not links and not (t.get("forward_media") and (m["videos"] or m["photos"])):
+                    last_id = pid
+                else:
+                    break
         st[self.task_id] = {"last_id": last_id}
         save_state(st)
         if changed:
@@ -694,8 +801,8 @@ async def api_preview(req: Request):
     source = cfg.get("source_channel") or "proxy_pub"
     try:
         page = fetch_page(source)
-        msgs = parse_messages(page)
-        if not msgs:
+        rich = parse_rich(page)
+        if not rich:
             return {"ok": False, "msg": "未解析到消息"}
         pid, links = msgs[-1]
         content = build_content(links, cfg)
@@ -720,6 +827,7 @@ def api_status(req: Request):
                     "source_channel": t.get("source_channel"),
                     "target_chat_id": t.get("target_chat_id"),
                     "forward_enabled": t.get("forward_enabled"),
+                    "forward_media": t.get("forward_media"),
                     "last_id": (st.get(tid) or {}).get("last_id", 0),
                     "sent_count": len(sent.get(tid) or {}) if isinstance(sent.get(tid), dict) else 0,
                     "last_run": r.last_run if r else None,
@@ -820,6 +928,7 @@ async function load(){
     const div=document.createElement('div'); div.className='task-row';
     div.innerHTML='<div><div class="task-name">'+esc(t.name)
       +' <span class="status">'+(t.forward_enabled?'运行中':'已暂停')+'</span></div><div class="task-meta">@'+esc(t.source_channel)+' → '+esc(String(t.target_chat_id||'(未填)'))
+      +(t.forward_media?' · <span class="status">含视频</span>':'')
       +' · 已推 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近发 '+(t.last_run||'-')+' · 最近查 '+(t.last_check||'-')
       +(t.last_error?' · <span style="color:#f87171">'+esc(t.last_error)+'</span>':'')+'</div></div>'
       +`<div class="btns"><a class="ghost" href="/task/${t.id}">编辑</a>`
@@ -841,6 +950,7 @@ def render_task_editor(task_id):
     e = esc
     chk1 = "checked" if c.get("forward_enabled") else ""
     chk2 = "checked" if c.get("dedupe") else ""
+    chk3 = "checked" if c.get("forward_media") else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{e(title)} - Proxy Relay</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>{COMMON_CSS}</style></head><body>
@@ -860,6 +970,7 @@ def render_task_editor(task_id):
 </div>
 <div class="chk"><input type="checkbox" id="forward_enabled" {chk1}><label style="margin:0">启用转发（关掉只是暂停，不删数据）</label></div>
 <div class="chk"><input type="checkbox" id="dedupe" {chk2}><label style="margin:0">去重（同一 post 只发一次）</label></div>
+<div class="chk"><input type="checkbox" id="forward_media" {chk3}><label style="margin:0">转发视频/图片（下载后立即上传，不缓存、不留文件；超过 50MB 跳过）</label></div>
 </div>
 
 <div class="card"><h2>2. 内容自定义</h2>
@@ -891,7 +1002,7 @@ def render_task_editor(task_id):
 const TID=document.getElementById('task_id').value;
 document.getElementById('delbtn').style.display=TID?'inline-block':'none';
 const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg',
-            'forward_enabled','dedupe','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
+            'forward_enabled','dedupe','forward_media','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
 async function post(u,b){{const r=await fetch(u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b||{{}})}});return r.json()}}
 function val(id){{const el=document.getElementById(id);if(!el)return '';return el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}
 function collect(){{const o={{}};if(TID)o.id=TID;for(const k of COLS)o[k]=val(k);return o}}
