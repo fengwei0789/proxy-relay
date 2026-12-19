@@ -688,8 +688,8 @@ async function load(){
       +' <span class="status">'+(t.forward_enabled?'运行中':'已暂停')+'</span></div><div class="task-meta">@'+esc(t.source_channel)+' → '+esc(String(t.target_chat_id||'(未填)'))
       +' · 已推 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近 '+(t.last_run||'-')
       +(t.last_error?' · <span style="color:#f87171">'+esc(t.last_error)+'</span>':'')+'</div></div>'
-      +'<div class="btns"><button class="ghost" onclick="location.href=\'/task/'+t.id+'\'">编辑</button>'
-      +'<button class="ghost" onclick="runNow(\''+t.id+'\')">立即执行</button></div>';
+      +`<div class="btns"><a class="ghost" href="/task/${t.id}">编辑</a>`
+      +`<button class="ghost" onclick="runNow('${t.id}')">立即执行</button></div>`;
     box.appendChild(div);
   }
 }
