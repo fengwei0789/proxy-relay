@@ -1,0 +1,15 @@
+services:
+  proxy-relay:
+    build: .
+    container_name: tg-proxy-relay
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
