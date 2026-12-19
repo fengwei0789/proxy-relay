@@ -519,6 +519,14 @@ def esc_text(x):
     return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _href_for(raw_url):
+    """t.me/proxy、t.me/socks 这类 Telegram 代理链接：href 用 tg:// 协议，客户端点开直接弹"添加代理"，
+    不会当成 t.me 用户名页面打开。显示文本仍是原 https://t.me/... 不变。"""
+    if raw_url.startswith("https://t.me/proxy?") or raw_url.startswith("https://t.me/socks?"):
+        return "tg://" + raw_url[len("https://t.me/"):]
+    return raw_url
+
+
 def linkify_esc(text):
     """转义文本，同时把裸 URL 变成可点击 <a>（先匹配原 URL 再转义，避免 &amp; 吞掉后面的内容）。"""
     out = []
@@ -526,7 +534,7 @@ def linkify_esc(text):
     for m in _URL_RE.finditer(text or ""):
         u = esc_text(m.group(1))
         out.append(esc_text(text[pos:m.start()]).rstrip("("))
-        out.append('<a href="' + u + '">' + u + '</a>')
+        out.append('<a href="' + esc_text(_href_for(m.group(1))) + '">' + u + '</a>')
         pos = m.end()
     out.append(esc_text((text or "")[pos:]))
     return "".join(out)
@@ -540,7 +548,7 @@ def parse_ad_text(raw):
     # 先处理 [文字](链接)，再从剩余文本里找裸链接；已生成 <a> 的部分占位保护
     held = []
     def _mk(m):
-        held.append('<a href="%s">%s</a>' % (esc_text(m.group(2)), esc_text(m.group(1))))
+        held.append('<a href="%s">%s</a>' % (esc_text(_href_for(m.group(2).strip())), esc_text(m.group(1))))
         return "\x00%d\x00" % (len(held) - 1)
     s = _AD_RE.sub(_mk, raw)
     out = linkify_esc(s)
