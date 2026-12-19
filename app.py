@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""@proxy_pub -> 自建群 的代理链接转发 bot + Web 后台
+"""Telegram 代理链接转发 bot + Web 后台（多任务版）
 
+每条「任务」= 一个源频道 -> 一个目标群/频道 + 自己的 Bot Token / 模板 / 正则。
 数据源: https://t.me/s/<SOURCE_CHANNEL>  (公开频道预览页, 无需入群/管理员权限)
-目标:   通过 Bot API 发送到 TARGET_CHAT_ID (可在后台修改)
-后台:   http://0.0.0.0:8080  (单页控制台, 账号密码来自环境变量)
+后台:   http://0.0.0.0:8080
 """
 
 import os
@@ -11,24 +11,23 @@ import re
 import time
 import json
 import html
+import hmac
+import hashlib
 import threading
 import logging
+import uuid
 from pathlib import Path
 from datetime import datetime
 
 import requests
-from fastapi import FastAPI, Request, Form, HTTPException
+from fastapi import FastAPI, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
-import hmac, hashlib
 import uvicorn
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("proxy-relay")
 
-# ---------------- 基础配置(仅环境变量给默认值, 可在后台覆盖) ----------------
 ENV_TOKEN = os.getenv("BOT_TOKEN", "")
 ENV_CHAT_ID = os.getenv("TARGET_CHAT_ID", "")
 ENV_SOURCE = os.getenv("SOURCE_CHANNEL", "proxy_pub")
@@ -40,24 +39,23 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / "state.json"
 CONF_FILE = DATA_DIR / "config.json"
 SENT_FILE = DATA_DIR / "sent.json"
-WEBJSON = CONF_FILE  # config.json remembers optional web_user / web_pass_hash
 
-PROXY_RE = re.compile(r'https?://t\.me/proxy\?[^\s"\'<>]+')
 POST_RE = re.compile(r'data-post="([^"]+?)/(\d+)"')
 
-DEFAULT_CONFIG = {
-    "source_channel": ENV_SOURCE or "proxy_pub",
-    "bot_token": ENV_TOKEN,
-    "target_chat_id": ENV_CHAT_ID,
+TASK_DEFAULTS = {
+    "name": "",
+    "source_channel": "proxy_pub",
+    "bot_token": "",
+    "target_chat_id": "",
     "poll_interval": 90,
     "forward_enabled": True,
-    "filter_regex": "",            # 仅当链接匹配此正则时才转发(空=全部)
-    "exclude_regex": "",           # 链接匹配此正则时排除
-    "header_text": "",             # 每条消息前加的前缀(支持 {date}/{time})
-    "footer_text": "",             # 每条消息后加的后缀
-    "prefix_link": "",             # 在转发块内加一个固定说明链接/文本
-    "dedupe": True,                 # 相同链接不重复发送
-    "max_links_per_msg": 0,        # 0=全部, >0 每个消息块最多发几条
+    "filter_regex": "",
+    "exclude_regex": "",
+    "header_text": "",
+    "footer_text": "",
+    "prefix_link": "",
+    "dedupe": True,
+    "max_links_per_msg": 0,
 }
 
 
@@ -76,21 +74,97 @@ def save_json(path, data):
 _conf_lock = threading.Lock()
 
 
+def _migrate(cfg):
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if "tasks" in cfg:
+        return cfg
+    legacy = {"id": "default", "name": "默认任务"}
+    for k in TASK_DEFAULTS:
+        if k in cfg:
+            legacy[k] = cfg[k]
+    legacy.setdefault("source_channel", ENV_SOURCE or "proxy_pub")
+    legacy.setdefault("bot_token", ENV_TOKEN)
+    legacy.setdefault("target_chat_id", ENV_CHAT_ID)
+    out = {"tasks": [legacy]}
+    for k in ("web_user", "web_pass_hash"):
+        if k in cfg:
+            out[k] = cfg[k]
+    return out
+
+
 def load_config():
-    cfg = dict(DEFAULT_CONFIG)
-    cfg.update(load_json(CONF_FILE, {}))
+    cfg = _migrate(load_json(CONF_FILE, {}))
+    tasks = []
+    for t in cfg.get("tasks") or []:
+        m = {"id": t.get("id") or uuid.uuid4().hex[:8]}
+        for k, dv in TASK_DEFAULTS.items():
+            m[k] = t.get(k, dv)
+        for k in ("poll_interval", "max_links_per_msg"):
+            try:
+                m[k] = int(m.get(k) or 0)
+            except Exception:
+                m[k] = TASK_DEFAULTS[k]
+        m["name"] = m.get("name") or m.get("source_channel") or "未命名"
+        tasks.append(m)
+    cfg["tasks"] = tasks
     return cfg
 
 
 def save_config(cfg):
     with _conf_lock:
-        current = load_config()
-        current.update(cfg)
-        save_json(CONF_FILE, current)
+        save_json(CONF_FILE, cfg)
+
+
+def get_task(task_id):
+    for t in load_config()["tasks"]:
+        if t.get("id") == task_id:
+            return t
+    return None
+
+
+def upsert_task(task_id, data):
+    cfg = load_config()
+    tasks = cfg["tasks"]
+    if task_id:
+        target = next(t for t in tasks if t.get("id") == task_id)
+    else:
+        target = {"id": uuid.uuid4().hex[:8]}
+        tasks.append(target)
+    for k in TASK_DEFAULTS:
+        if k in data:
+            target[k] = data[k]
+    # 数值字段：只有本次请求传了才更新（编辑时传部分字段不会把未传的归零）
+    for k in ("poll_interval", "max_links_per_msg"):
+        if k in data:
+            try:
+                target[k] = int(data[k] or 0)
+            except Exception:
+                target[k] = TASK_DEFAULTS[k]
+        else:
+            try:
+                target[k] = int(target.get(k) or 0)
+            except Exception:
+                target[k] = TASK_DEFAULTS[k]
+    try:
+        if int(target.get("poll_interval") or 0) < 10:
+            target["poll_interval"] = TASK_DEFAULTS["poll_interval"]
+    except Exception:
+        target["poll_interval"] = TASK_DEFAULTS["poll_interval"]
+    if not target.get("name"):
+        target["name"] = target.get("source_channel") or "未命名"
+    save_config(cfg)
+    return target
 
 
 def load_state():
-    return load_json(STATE_FILE, {"last_id": 0})
+    st = load_json(STATE_FILE, {})
+    if not isinstance(st, dict):
+        return {}
+    if "last_id" in st:
+        st = {"default": {"last_id": st["last_id"]}}
+        save_state(st)
+    return st
 
 
 def save_state(st):
@@ -98,18 +172,23 @@ def save_state(st):
 
 
 def load_sent():
-    return load_json(SENT_FILE, {})
+    sent = load_json(SENT_FILE, {})
+    if not isinstance(sent, dict):
+        return {}
+    if sent and all(str(k).isdigit() for k in sent.keys()):
+        sent = {"default": sent}
+        save_sent(sent)
+    return sent
 
 
 def save_sent(sent):
-    # 限制历史大小
-    if len(sent) > 5000:
-        items = sorted(sent.items(), key=lambda kv: kv[1])[-3000:]
-        sent = dict(items)
+    for tid, m in list(sent.items()):
+        if isinstance(m, dict) and len(m) > 5000:
+            sent[tid] = dict(sorted(m.items(), key=lambda kv: kv[1])[-3000:])
     save_json(SENT_FILE, sent)
 
 
-# ---------------- Telegram 操作 ----------------
+# ---------------- Telegram ----------------
 def tg_get(token, method, params=None):
     return requests.get(f"https://api.telegram.org/bot{token}/{method}",
                         params=params or {}, timeout=20).json()
@@ -130,13 +209,13 @@ def send_message(token, chat_id, text):
 def fetch_page(source):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    source = str(source).lstrip("@").strip()
     r = requests.get(f"https://t.me/s/{source}", headers=headers, timeout=20)
     r.raise_for_status()
     return r.text
 
 
 def parse_messages(page_html):
-    """返回 [(post_id, [规范链接...]), ...] 升序"""
     blocks = re.split(r'(?=data-post=")', page_html)
     out = []
     for b in blocks:
@@ -154,7 +233,6 @@ def parse_messages(page_html):
 
 
 def build_content(links, cfg):
-    """按后台配置拼出要发送的文本"""
     flt = cfg.get("filter_regex") or ""
     exc = cfg.get("exclude_regex") or ""
     picked = []
@@ -177,93 +255,122 @@ def build_content(links, cfg):
         picked = picked[:limit]
     if not picked:
         return None
-
     now = datetime.now()
-    body = "\n".join(picked)
     parts = []
     if cfg.get("header_text"):
         parts.append(cfg["header_text"].replace("{date}", now.strftime("%Y-%m-%d"))
                      .replace("{time}", now.strftime("%H:%M")))
     if cfg.get("prefix_link"):
         parts.append(cfg["prefix_link"])
-    parts.append(body)
+    parts.append("\n".join(picked))
     if cfg.get("footer_text"):
         parts.append(cfg["footer_text"])
     return "\n".join(parts)
 
 
-# ---------------- 后台轮询线程 ----------------
-class Relay:
-    def __init__(self):
-        self.stop = False
+# ---------------- 轮询 ----------------
+class TaskRunner:
+    def __init__(self, task_id):
+        self.task_id = task_id
         self.last_run = None
         self.last_error = ""
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
 
     def run_forever(self):
-        while not self.stop:
+        while not self._stop.is_set():
             try:
                 self.tick()
             except Exception as e:
                 self.last_error = str(e)
-                log.warning("tick 异常: %s", e)
-            cfg = load_config()
-            time.sleep(max(10, int(cfg.get("poll_interval") or 90)))
+                log.warning("[%s] tick 异常: %s", self.task_id, e)
+            t = get_task(self.task_id) or {}
+            self._stop.wait(max(10, int(t.get("poll_interval") or 90)))
 
     def tick(self):
-        cfg = load_config()
-        if not cfg.get("forward_enabled", True):
+        t = get_task(self.task_id)
+        if not t:
+            self.last_error = "任务不存在"
             return
-        token = cfg.get("bot_token") or ENV_TOKEN
-        chat_id = cfg.get("target_chat_id") or ENV_CHAT_ID
-        source = cfg.get("source_channel") or ENV_SOURCE
+        if not t.get("forward_enabled", True):
+            return
+        token = t.get("bot_token") or ENV_TOKEN
+        chat_id = t.get("target_chat_id") or ENV_CHAT_ID
+        source = t.get("source_channel") or ENV_SOURCE
         if not token or not chat_id or not source:
             self.last_error = "缺少 token/chat/source 配置"
             return
-
         page = fetch_page(source)
         msgs = parse_messages(page)
         if not msgs:
             return
-
         st = load_state()
-        last_id = int(st.get("last_id") or 0)
+        last_id = int((st.get(self.task_id) or {}).get("last_id") or 0)
         sent = load_sent()
-
+        mine = sent.get(self.task_id) if isinstance(sent.get(self.task_id), dict) else {}
+        changed = False
         for pid, links in msgs:
             if pid <= last_id:
                 continue
-            content = build_content(links, cfg)
+            content = build_content(links, t)
             if not content:
                 last_id = pid
-                save_state({"last_id": last_id})
                 continue
-
-            if cfg.get("dedupe", True):
-                # 去重键: 消息id
-                if str(pid) in sent:
-                    last_id = pid
-                    save_state({"last_id": last_id})
-                    continue
-
+            if t.get("dedupe", True) and str(pid) in mine:
+                last_id = pid
+                continue
             ok, info = send_message(token, chat_id, content)
             if ok:
-                log.info("已推送 post=%s (%d 链接)", pid, len(links))
-                sent[str(pid)] = int(time.time())
-                save_sent(sent)
+                log.info("[%s] 已推送 post=%s (%d 链接)", self.task_id, pid, len(links))
+                mine[str(pid)] = int(time.time())
+                changed = True
                 last_id = pid
-                save_state({"last_id": last_id})
                 self.last_run = datetime.now().isoformat(timespec="seconds")
                 self.last_error = ""
             else:
                 self.last_error = str(info)
-                log.warning("发送失败 post=%s: %s", pid, info)
+                log.warning("[%s] 发送失败 post=%s: %s", self.task_id, pid, info)
                 break
+        st[self.task_id] = {"last_id": last_id}
+        save_state(st)
+        if changed:
+            sent[self.task_id] = mine
+            save_sent(sent)
 
 
-relay = Relay()
+_runners_lock = threading.Lock()
+runners = {}
+
+
+def _start_runner(task_id):
+    r = TaskRunner(task_id)
+    runners[task_id] = r
+    threading.Thread(target=r.run_forever, daemon=True).start()
+    return r
+
+
+def sync_runners():
+    with _runners_lock:
+        wanted = {t["id"] for t in load_config()["tasks"]}
+        for tid in list(runners):
+            if tid not in wanted:
+                runners.pop(tid).stop()
+        for tid in wanted:
+            if tid not in runners:
+                _start_runner(tid)
+
+
+def runner_for(task_id):
+    with _runners_lock:
+        return runners.get(task_id) or _start_runner(task_id)
+
 
 # ---------------- Web ----------------
 app = FastAPI(title="Proxy Relay 控制台")
+
+
 def _sign(s):
     return hmac.new(SECRET_KEY.encode(), s.encode(), hashlib.sha256).hexdigest()
 
@@ -277,10 +384,8 @@ def _pw_hash(pw: str) -> str:
 
 
 def get_auth():
-    cfg = load_json(WEBJSON, {})
-    user = cfg.get("web_user") or WEB_USER
-    ph = cfg.get("web_pass_hash") or _pw_hash(WEB_PASS)
-    return user, ph
+    cfg = load_json(CONF_FILE, {})
+    return cfg.get("web_user") or WEB_USER, cfg.get("web_pass_hash") or _pw_hash(WEB_PASS)
 
 
 def auth_ok(username: str, password: str) -> bool:
@@ -295,7 +400,6 @@ def is_logged_in(req: Request) -> bool:
     user, sig = tok.split(":", 1)
     if user != get_auth()[0] or not _verify(sig, user):
         return False
-    # 改密后旧 cookie 自动失效
     ts = req.cookies.get("pwstamp") or ""
     return hmac.compare_digest(ts, get_auth()[1][:16])
 
@@ -319,10 +423,16 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#3b82f6;co
 def index(req: Request):
     if not is_logged_in(req):
         return RedirectResponse("/login")
-    cfg = load_config()
-    st = load_state()
-    sent = load_sent()
-    return HTMLResponse(render_console(cfg, st, sent))
+    return HTMLResponse(render_console())
+
+
+@app.get("/task/{task_id}", response_class=HTMLResponse)
+def task_page(req: Request, task_id: str):
+    if not is_logged_in(req):
+        return RedirectResponse("/login")
+    if task_id != "new" and not get_task(task_id):
+        return RedirectResponse("/")
+    return HTMLResponse(render_task_editor(task_id))
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -344,44 +454,7 @@ def login_post(username: str = Form(...), password: str = Form(...)):
 def logout():
     resp = RedirectResponse("/login", status_code=302)
     resp.delete_cookie("sid")
-    return resp
-
-
-@app.post("/api/config")
-async def api_config(req: Request):
-    if not is_logged_in(req):
-        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
-    data = await req.json()
-    allowed = set(DEFAULT_CONFIG.keys())
-    upd = {k: v for k, v in data.items() if k in allowed}
-    # 数值类转换
-    for k in ("poll_interval", "max_links_per_msg"):
-        if k in upd:
-            try:
-                upd[k] = int(upd[k] or 0)
-            except Exception:
-                upd[k] = 0
-    save_config(upd)
-    return {"ok": True, "config": load_config()}
-
-
-@app.post("/api/password")
-async def api_password(req: Request):
-    if not is_logged_in(req):
-        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
-    data = await req.json()
-    old = data.get("old_password", "")
-    new = data.get("new_password", "")
-    if not auth_ok(get_auth()[0], old):
-        return {"ok": False, "msg": "当前密码不正确"}
-    if len(new) < 4:
-        return {"ok": False, "msg": "新密码至少 4 位"}
-    cfg = load_json(WEBJSON, {})
-    cfg["web_user"] = get_auth()[0]
-    cfg["web_pass_hash"] = _pw_hash(new)
-    WEBJSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
-    resp = JSONResponse({"ok": True, "msg": "密码已修改，旧登录全部失效"})
-    resp.set_cookie("pwstamp", cfg["web_pass_hash"][:16], max_age=7 * 86400, httponly=True)
+    resp.delete_cookie("pwstamp")
     return resp
 
 
@@ -392,13 +465,76 @@ def api_config_get(req: Request):
     return {"ok": True, "config": load_config()}
 
 
+@app.post("/api/task")
+async def api_task_save(req: Request):
+    if not is_logged_in(req):
+        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
+    data = await req.json()
+    task_id = data.get("id") or ""
+    if task_id and not get_task(task_id):
+        return {"ok": False, "msg": "任务不存在"}
+    t = upsert_task(task_id or None, data)
+    sync_runners()
+    return {"ok": True, "task": t, "config": load_config()}
+
+
+@app.post("/api/task/delete")
+async def api_task_delete(req: Request):
+    if not is_logged_in(req):
+        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
+    data = await req.json()
+    task_id = data.get("id") or ""
+    if not task_id or not get_task(task_id):
+        return {"ok": False, "msg": "任务不存在"}
+    cfg = load_config()
+    cfg["tasks"] = [t for t in cfg["tasks"] if t.get("id") != task_id]
+    save_config(cfg)
+    st = load_state()
+    if task_id in st:
+        st.pop(task_id)
+        save_state(st)
+    sent = load_sent()
+    if task_id in sent:
+        sent.pop(task_id)
+        save_sent(sent)
+    sync_runners()
+    return {"ok": True, "config": load_config()}
+
+
+@app.post("/api/run")
+async def api_run(req: Request):
+    if not is_logged_in(req):
+        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
+    body = await req.body()
+    data = await req.json() if body else {}
+    task_id = data.get("id") or ""
+    if task_id:
+        if not get_task(task_id):
+            return {"ok": False, "msg": "任务不存在"}
+        r = runner_for(task_id)
+        try:
+            r.tick()
+            return {"ok": True, "msg": f"已执行一轮 (last_id={load_state().get(task_id, {}).get('last_id')})",
+                    "last_run": r.last_run, "last_error": r.last_error}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+    for t in load_config()["tasks"]:
+        try:
+            runner_for(t["id"]).tick()
+        except Exception as e:
+            log.warning("tick %s: %s", t["id"], e)
+    return {"ok": True, "msg": "已执行所有任务一轮"}
+
+
 @app.post("/api/test")
 async def api_test(req: Request):
     if not is_logged_in(req):
         return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
-    data = await req.json()
-    token = data.get("bot_token") or load_config().get("bot_token")
-    chat_id = data.get("target_chat_id") or load_config().get("target_chat_id")
+    body = await req.body()
+    data = await req.json() if body else {}
+    t = get_task(data.get("id") or "") or {}
+    token = data.get("bot_token") or t.get("bot_token") or ""
+    chat_id = data.get("target_chat_id") or t.get("target_chat_id") or ""
     text = data.get("text") or "测试消息: Proxy Relay 连接正常 ✅"
     if not token:
         return {"ok": False, "msg": "缺少 bot_token"}
@@ -409,29 +545,20 @@ async def api_test(req: Request):
         ok, info = send_message(token, chat_id, text)
         return {"ok": ok, "msg": "已发送测试消息" if ok else f"发送失败: {info}",
                 "bot": me.get("result", {}).get("username")}
-    return {"ok": True, "msg": f"token 有效 @{me.get('result', {}).get('username')}", "bot": me.get("result", {}).get("username")}
-
-
-@app.post("/api/run")
-def api_run(req: Request):
-    if not is_logged_in(req):
-        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
-    try:
-        relay.tick()
-        return {"ok": True, "msg": f"已执行一轮 (last_id={load_state().get('last_id')})",
-                "last_run": relay.last_run, "last_error": relay.last_error}
-    except Exception as e:
-        return {"ok": False, "msg": str(e)}
+    return {"ok": True, "msg": f"token 有效 @{me.get('result', {}).get('username')}",
+            "bot": me.get("result", {}).get("username")}
 
 
 @app.post("/api/preview")
 async def api_preview(req: Request):
-    """预览: 用当前后台配置, 把最新一条消息渲染成要发送的文本"""
     if not is_logged_in(req):
         return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
-    data = await req.json() if await req.body() else {}
-    cfg = load_config()
-    cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
+    body = await req.body()
+    data = await req.json() if body else {}
+    t = get_task(data.get("id") or "") or {}
+    cfg = dict(TASK_DEFAULTS)
+    cfg.update(t)
+    cfg.update({k: v for k, v in data.items() if k in TASK_DEFAULTS})
     source = cfg.get("source_channel") or "proxy_pub"
     try:
         page = fetch_page(source)
@@ -440,7 +567,8 @@ async def api_preview(req: Request):
             return {"ok": False, "msg": "未解析到消息"}
         pid, links = msgs[-1]
         content = build_content(links, cfg)
-        return {"ok": True, "post_id": pid, "links": links, "content": content or "(过滤后为空, 不会发送)"}
+        return {"ok": True, "post_id": pid, "links": links,
+                "content": content or "(过滤后为空, 不会发送)"}
     except Exception as e:
         return {"ok": False, "msg": str(e)}
 
@@ -450,105 +578,202 @@ def api_status(req: Request):
     if not is_logged_in(req):
         return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
     cfg = load_config()
-    return {"ok": True, "last_id": load_state().get("last_id"),
-            "sent_count": len(load_sent()),
-            "last_run": relay.last_run, "last_error": relay.last_error,
-            "username": "admin"}
+    st = load_state()
+    sent = load_sent()
+    out = []
+    for t in cfg["tasks"]:
+        tid = t["id"]
+        r = runners.get(tid)
+        out.append({"id": tid, "name": t.get("name"),
+                    "source_channel": t.get("source_channel"),
+                    "target_chat_id": t.get("target_chat_id"),
+                    "forward_enabled": t.get("forward_enabled"),
+                    "last_id": (st.get(tid) or {}).get("last_id", 0),
+                    "sent_count": len(sent.get(tid) or {}) if isinstance(sent.get(tid), dict) else 0,
+                    "last_run": r.last_run if r else None,
+                    "last_error": r.last_error if r else ""})
+    return {"ok": True, "tasks": out, "username": get_auth()[0]}
 
 
-def render_console(cfg, st, sent):
-    import json as _json
-    cfg_json = _json.dumps(cfg, ensure_ascii=False)
-    return f"""<!doctype html><html><head><meta charset="utf-8">
+@app.post("/api/password")
+async def api_password(req: Request):
+    if not is_logged_in(req):
+        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
+    data = await req.json()
+    if not auth_ok(get_auth()[0], data.get("old_password", "")):
+        return {"ok": False, "msg": "当前密码不正确"}
+    new = data.get("new_password", "")
+    if len(new) < 4:
+        return {"ok": False, "msg": "新密码至少 4 位"}
+    cfg = load_json(CONF_FILE, {})
+    cfg["web_user"] = get_auth()[0]
+    cfg["web_pass_hash"] = _pw_hash(new)
+    save_json(CONF_FILE, cfg)
+    resp = JSONResponse({"ok": True, "msg": "密码已修改，旧登录全部失效"})
+    resp.set_cookie("pwstamp", cfg["web_pass_hash"][:16], max_age=7 * 86400, httponly=True)
+    return resp
+
+
+# ---------------- 页面 ----------------
+COMMON_CSS = """
+:root{--bg:#0f172a;--card:#1e293b;--line:#334155;--txt:#e2e8f0;--mut:#94a3b8;--pri:#3b82f6}
+*{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt)}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 22px;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin:0} a{color:var(--pri);text-decoration:none}
+main{max-width:900px;margin:0 auto;padding:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 12px;color:#93c5fd}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+input[type=text],input[type=number],input[type=password],textarea{width:100%;padding:9px;border-radius:8px;border:1px solid var(--line);background:#0f172a;color:var(--txt);font-size:14px}
+textarea{font-family:ui-monospace,monospace;min-height:64px}
+.row{display:flex;gap:14px;flex-wrap:wrap} .row>div{flex:1;min-width:180px}
+.chk{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:14px}
+button{padding:9px 16px;border:0;border-radius:8px;background:var(--pri);color:#fff;font-size:14px;cursor:pointer;margin-right:6px}
+button.ghost{background:#334155} button.danger{background:#7f1d1d}
+.out{background:#0b1220;border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:13px;min-height:50px}
+.status{font-size:13px;color:var(--mut)}
+.task-row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 0;border-bottom:1px solid var(--line)}
+.task-row:last-child{border-bottom:0}
+.task-name{font-size:15px;font-weight:600}
+.task-meta{font-size:12px;color:var(--mut);margin-top:4px}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+"""
+
+
+def esc(s):
+    return (str(s if s is not None else "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def render_console():
+    return """<!doctype html><html><head><meta charset="utf-8">
 <title>Proxy Relay 控制台</title><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-:root{{--bg:#0f172a;--card:#1e293b;--line:#334155;--txt:#e2e8f0;--mut:#94a3b8;--pri:#3b82f6}}
-*{{box-sizing:border-box}} body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt)}}
-header{{display:flex;justify-content:space-between;align-items:center;padding:14px 22px;border-bottom:1px solid var(--line)}}
-header h1{{font-size:18px;margin:0}} a{{color:var(--pri);text-decoration:none}}
-main{{max-width:860px;margin:0 auto;padding:18px}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}}
-.card h2{{font-size:15px;margin:0 0 12px;color:#93c5fd}}
-label{{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}}
-input[type=text],input[type=number],input[type=password],textarea{{width:100%;padding:9px;border-radius:8px;border:1px solid var(--line);background:#0f172a;color:var(--txt);font-size:14px}}
-textarea{{font-family:ui-monospace,monospace;min-height:70px}}
-.row{{display:flex;gap:14px;flex-wrap:wrap}} .row>div{{flex:1;min-width:180px}}
-.chk{{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:14px}}
-button{{padding:9px 16px;border:0;border-radius:8px;background:var(--pri);color:#fff;font-size:14px;cursor:pointer}}
-button.ghost{{background:#334155}}
-.out{{background:#0b1220;border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:13px;min-height:50px}}
-.status{{font-size:13px;color:var(--mut)}}
-.tag{{display:inline-block;padding:2px 8px;border-radius:999px;background:#1e3a5f;font-size:12px;margin-left:8px}}
-</style></head><body>
-<header><h1>Proxy Relay 控制台 <span class="tag">@{cfg.get('source_channel','')}</span></h1>
-<div><span class="status" id="stat"></span> <a href="/logout">退出</a></div></header>
+<style>""" + COMMON_CSS + """</style></head><body>
+<header><h1>Proxy Relay 控制台</h1><div><span class="status" id="stat"></span> <a href="/logout">退出</a></div></header>
 <main>
-<div class="card"><h2>1. 基本配置</h2>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <h2 style="margin:0">转发任务</h2>
+    <button class="ghost" onclick="location.href='/task/new'">+ 新建任务</button>
+  </div>
+  <div id="tasks">加载中...</div>
+</div>
+<div class="card"><h2>修改后台密码</h2>
 <div class="row">
-<div><label>源频道 username</label><input type="text" id="source_channel" value="{cfg.get('source_channel','')}"></div>
-<div><label>目标群 chat_id</label><input type="text" id="target_chat_id" value="{cfg.get('target_chat_id','')}"></div>
-</div>
-<label>Bot Token</label><input type="password" id="bot_token" value="{cfg.get('bot_token','')}">
-<div class="row">
-<div><label>轮询间隔(秒)</label><input type="number" id="poll_interval" value="{cfg.get('poll_interval',90)}"></div>
-<div><label>每条消息最多链接数 (0=全部)</label><input type="number" id="max_links_per_msg" value="{cfg.get('max_links_per_msg',0)}"></div>
-</div>
-<div class="chk"><input type="checkbox" id="forward_enabled" {'checked' if cfg.get('forward_enabled',True) else ''}><label style="margin:0">启用转发</label></div>
-<div class="chk"><input type="checkbox" id="dedupe" {'checked' if cfg.get('dedupe',True) else ''}><label style="margin:0">相同消息不重复发送</label></div>
-<div style="margin-top:14px;display:flex;gap:10px"><button onclick="save()">保存配置</button>
-<button class="ghost" onclick="testConn()">测试连接</button>
-<button class="ghost" onclick="runNow()">立即执行一轮</button></div>
-<div class="out" id="msg" style="margin-top:12px">就绪</div>
-</div>
-
-<div class="card"><h2>2. 转发内容自定义</h2>
-<label>每条消息前加的前缀文本 (支持 {{date}} / {{time}} 占位)</label>
-<textarea id="header_text">{cfg.get('header_text','')}</textarea>
-<label>每条消息后加的后缀文本</label>
-<textarea id="footer_text">{cfg.get('footer_text','')}</textarea>
-<label>固定说明/链接(插在链接块之前, 可留空)</label>
-<input type="text" id="prefix_link" value="{cfg.get('prefix_link','')}">
-<div class="row">
-<div><label>包含正则 (仅匹配的链接才转发, 空=全部)</label><input type="text" id="filter_regex" value="{cfg.get('filter_regex','')}" placeholder="如 proxy\\?server"></div>
-<div><label>排除正则</label><input type="text" id="exclude_regex" value="{cfg.get('exclude_regex','')}" placeholder="如 广告|推广"></div>
-</div>
-<label>预览 (用当前表单配置渲染最新一条消息)</label>
-<div class="out" id="preview">点击下方按钮预览</div>
-<div style="margin-top:12px"><button onclick="preview()">预览最新消息</button>
-<button class="ghost" onclick="save(true)">保存自定义内容</button></div>
-</div>
-
-<div class="card"><h2>3. 修改后台密码</h2>
-<div class="row">
-<div><label>当前密码</label><input type="password" id="old_password" placeholder="当前密码"></div>
+<div><label>当前密码</label><input type="password" id="old_password"></div>
 <div><label>新密码</label><input type="password" id="new_password" placeholder="至少 4 位"></div>
 </div>
 <div style="margin-top:12px"><button onclick="chpw()">修改密码</button></div>
-<div class="out" id="pmsg" style="margin-top:12px">改完立即生效，下次登录用新密码</div>
+<div class="out" id="pmsg" style="margin-top:12px">改完立即生效，旧登录全部失效</div>
 </div>
-
-<div class="card"><h2>4. 状态</h2>
-<div class="status">最后已推送消息 ID: <b>{st.get('last_id',0)}</b> · 已推送记录: <b>{len(sent)}</b> 条 · 最近一轮: <b>{relay.last_run or '-'}</b></div>
+<div class="card"><h2>说明</h2>
+<div class="status">每条任务 = 一个源频道 → 一个目标群/频道，各用各自的 Bot Token 发送，互不影响。想转发别的频道，点「新建任务」即可，不用改 .env、不用重启。</div>
 </div>
 </main>
 <script>
-const F={{bot_token:'', target_chat_id:'', source_channel:'', forward_enabled:true, dedupe:true, poll_interval:90, max_links_per_msg:0,
- header_text:'', footer_text:'', prefix_link:'', filter_regex:'', exclude_regex:''}};
-function collect(){{const o={{}};for(const k of Object.keys(F)){{const el=document.getElementById(k);if(!el)continue;o[k]=el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}return o}}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+async function chpw(){const d=await post('/api/password',{old_password:document.getElementById('old_password').value,new_password:document.getElementById('new_password').value});document.getElementById('pmsg').textContent=d.msg}
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function runNow(id){const d=await post('/api/run',{id});alert(d.ok?d.msg:('失败: '+d.msg));load()}
+async function load(){
+  const r=await fetch('/api/status'); const d=await r.json();
+  if(!d.ok){document.getElementById('tasks').textContent='加载失败(可能未登录)';return}
+  document.getElementById('stat').textContent='共 '+d.tasks.length+' 条任务';
+  const box=document.getElementById('tasks'); box.innerHTML='';
+  if(!d.tasks.length){box.innerHTML='<div class="status">还没有任务，点右上角新建</div>';return}
+  for(const t of d.tasks){
+    const div=document.createElement('div'); div.className='task-row';
+    div.innerHTML='<div><div class="task-name">'+esc(t.name)
+      +' <span class="status">'+(t.forward_enabled?'运行中':'已暂停')+'</span></div><div class="task-meta">@'+esc(t.source_channel)+' → '+esc(String(t.target_chat_id||'(未填)'))
+      +' · 已推 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近 '+(t.last_run||'-')
+      +(t.last_error?' · <span style="color:#f87171">'+esc(t.last_error)+'</span>':'')+'</div></div>'
+      +'<div class="btns"><button class="ghost" onclick="location.href=\'/task/'+t.id+'\'">编辑</button>'
+      +'<button class="ghost" onclick="runNow(\''+t.id+'\')">立即执行</button></div>';
+    box.appendChild(div);
+  }
+}
+load(); setInterval(load,15000);
+</script></body></html>"""
+
+
+def render_task_editor(task_id):
+    t = None if task_id == "new" else get_task(task_id)
+    c = dict(TASK_DEFAULTS)
+    if t:
+        c.update(t)
+    tid = "" if not t else c["id"]
+    title = "新建任务" if not t else ("编辑任务 · " + str(c.get("name") or c.get("source_channel")))
+    e = esc
+    chk1 = "checked" if c.get("forward_enabled") else ""
+    chk2 = "checked" if c.get("dedupe") else ""
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<title>{e(title)} - Proxy Relay</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>{COMMON_CSS}</style></head><body>
+<header><h1>{e(title)}</h1><div><a href="/">&larr; 返回任务列表</a> &nbsp; <a href="/logout">退出</a></div></header>
+<main>
+<input type="hidden" id="task_id" value="{e(tid)}">
+<div class="card"><h2>1. 基本配置</h2>
+<label>任务名称（自己看的）</label><input type="text" id="name" value="{e(c.get('name'))}">
+<div class="row">
+<div><label>源频道 username（不带 @）</label><input type="text" id="source_channel" value="{e(c.get('source_channel'))}"></div>
+<div><label>目标 chat_id</label><input type="text" id="target_chat_id" value="{e(c.get('target_chat_id'))}" placeholder="-100..."></div>
+</div>
+<label>Bot Token（这条任务专用的 bot）</label><input type="password" id="bot_token" value="{e(c.get('bot_token'))}" placeholder="123456:AA....">
+<div class="row">
+<div><label>轮询间隔（秒，最小 10）</label><input type="number" id="poll_interval" value="{e(c.get('poll_interval'))}" min="10"></div>
+<div><label>每条消息最多发几条链接（0=全部）</label><input type="number" id="max_links_per_msg" value="{e(c.get('max_links_per_msg'))}" min="0"></div>
+</div>
+<div class="chk"><input type="checkbox" id="forward_enabled" {chk1}><label style="margin:0">启用转发（关掉只是暂停，不删数据）</label></div>
+<div class="chk"><input type="checkbox" id="dedupe" {chk2}><label style="margin:0">去重（同一 post 只发一次）</label></div>
+</div>
+
+<div class="card"><h2>2. 内容自定义</h2>
+<label>前缀文字（支持 {{date}} / {{time}}）</label><textarea id="header_text">{e(c.get('header_text'))}</textarea>
+<label>固定说明链接/文字（放在链接前面）</label><input type="text" id="prefix_link" value="{e(c.get('prefix_link'))}">
+<label>后缀文字</label><textarea id="footer_text">{e(c.get('footer_text'))}</textarea>
+<div class="row">
+<div><label>包含正则（留空=全部）</label><input type="text" id="filter_regex" value="{e(c.get('filter_regex'))}"></div>
+<div><label>排除正则（命中就丢弃）</label><input type="text" id="exclude_regex" value="{e(c.get('exclude_regex'))}"></div>
+</div>
+</div>
+
+<div class="card"><h2>3. 操作</h2>
+<div class="btns">
+<button onclick="save()">保存</button>
+<button class="ghost" onclick="test()">测试连接</button>
+<button class="ghost" onclick="preview()">预览一条</button>
+<button class="ghost" onclick="run()">立即执行一轮</button>
+<button class="danger" id="delbtn" onclick="del()">删除任务</button>
+</div>
+<div class="out" id="msg" style="margin-top:12px">保存后立即生效：后台线程每轮都重新读取最新配置，无需重启。</div>
+<div class="status" id="lastinfo" style="margin-top:8px"></div>
+</div>
+<div class="card"><h2>4. 说明</h2>
+<div class="status">保存后任务会立即出现在控制台。点「测试连接」会先校验 Bot Token，填了目标 chat_id 还会发一条测试消息；点「预览一条」用当前表单里的正则和模板渲染源频道最新一条消息，不会真的发送。</div>
+</div>
+</main>
+<script>
+const TID=document.getElementById('task_id').value;
+document.getElementById('delbtn').style.display=TID?'inline-block':'none';
+const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg',
+            'forward_enabled','dedupe','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
+async function post(u,b){{const r=await fetch(u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b||{{}})}});return r.json()}}
+function val(id){{const el=document.getElementById(id);if(!el)return '';return el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}
+function collect(){{const o={{}};if(TID)o.id=TID;for(const k of COLS)o[k]=val(k);return o}}
 function show(t){{document.getElementById('msg').textContent=t}}
-async function post(url,body){{const r=await fetch(url,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body||{{}})}});return r.json()}}
-async function save(silent){{const d=await post('/api/config',collect());show(d.ok?'配置已保存':'失败: '+JSON.stringify(d));if(!silent)return}}
-async function testConn(){{const d=await post('/api/test',collect());show(d.msg+ (d.bot?' (@'+d.bot+')':''))}}
-async function runNow(){{const d=await post('/api/run');show(d.msg+(d.last_error?' | 最近错误: '+d.last_error:''))}}
-async function preview(){{const d=await post('/api/preview',collect());if(d.ok){{document.getElementById('preview').textContent=(d.content||'')+'\\n\\n[post_id='+d.post_id+']'}}else document.getElementById('preview').textContent='预览失败: '+d.msg}}
-async function chpw(){{const d=await post('/api/password',{{old_password:document.getElementById('old_password').value,new_password:document.getElementById('new_password').value}});document.getElementById('pmsg').textContent=d.msg}}
-async function refresh(){{try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok)document.getElementById('stat').textContent='最近一轮 '+(d.last_run||'-')+' · 已推送 '+d.sent_count+' 条'}}catch(e){{}}}}
-refresh(); setInterval(refresh, 15000);
+async function save(){{const d=await post('/api/task',collect());if(d.ok){{show('已保存');location.href='/'}}else show('保存失败: '+d.msg)}}
+async function test(){{show('测试中...');const d=await post('/api/test',collect());show((d.ok?'OK: ':'失败: ')+d.msg+(d.bot?' (@'+d.bot+')':''))}}
+async function preview(){{show('抓取中...');const d=await post('/api/preview',collect());if(d.ok){{show('预览(不会真的发送, post_id='+d.post_id+'):\\n'+d.content)}}else show('预览失败: '+d.msg)}}
+async function run(){{let d;if(TID){{d=await post('/api/run',{{id:TID}})}}else{{d=await post('/api/run',{{}})}}show((d.ok?'':'失败: ')+d.msg+(d.last_error?' | 最近错误: '+d.last_error:''))}}
+async function del(){{if(!confirm('确定删除这个任务吗？该任务的发送记录和进度也会一并删除。'))return;const d=await post('/api/task/delete',{{id:TID}});if(d.ok){{location.href='/'}}else show('删除失败: '+d.msg)}}
+async function refresh(){{if(!TID)return;try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok){{const t=d.tasks.find(x=>x.id===TID);if(t)document.getElementById('lastinfo').textContent='已推送 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近 '+(t.last_run||'-')+(t.last_error?' · 错误: '+t.last_error:'')}}}}catch(e){{}}}}
+refresh(); setInterval(refresh,10000);
 </script></body></html>"""
 
 
 def main():
-    threading.Thread(target=relay.run_forever, daemon=True).start()
+    sync_runners()
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("WEB_PORT", "8080")), log_level="info")
 
 

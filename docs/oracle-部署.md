@@ -23,13 +23,17 @@ vi .env
 SOURCE_CHANNEL=proxy_pub
 BOT_TOKEN=你的bot token
 TARGET_CHAT_ID=-100xxxxxxxxxx      # 目标群 chat_id
-POLL_INTERVAL=90
 WEB_USER=admin
 WEB_PASS=换一个强密码
 WEB_PORT=8080
 SECRET_KEY=随便一长串随机字符
 DATA_DIR=/data
 ```
+
+> 多任务版：`SOURCE_CHANNEL`/`BOT_TOKEN`/`TARGET_CHAT_ID` 只作为启动时「默认任务」的初始值。
+> 启动后打开后台，点「+ 新建任务」即可为别的源频道配独立的目标群/Bot Token/模板，
+> 保存在 `./data/config.json`，**不需要改 `.env`、不需要重启**。
+> 旧版单任务 `data/config.json` 会在启动时自动迁移成列表里的「默认任务」。
 
 ```bash
 # 4. 构建并启动（compose 里已把宿主机端口映射成 8081）
