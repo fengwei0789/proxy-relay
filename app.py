@@ -40,6 +40,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / "state.json"
 CONF_FILE = DATA_DIR / "config.json"
 SENT_FILE = DATA_DIR / "sent.json"
+WEBJSON = CONF_FILE  # config.json remembers optional web_user / web_pass_hash
 
 PROXY_RE = re.compile(r'https?://t\.me/proxy\?[^\s"\'<>]+')
 POST_RE = re.compile(r'data-post="([^"]+?)/(\d+)"')
@@ -271,12 +272,32 @@ def _verify(sig, s):
     return hmac.compare_digest(_sign(s), str(sig or ""))
 
 
+def _pw_hash(pw: str) -> str:
+    return hmac.new(SECRET_KEY.encode(), ("pw::" + pw).encode(), hashlib.sha256).hexdigest()
+
+
+def get_auth():
+    cfg = load_json(WEBJSON, {})
+    user = cfg.get("web_user") or WEB_USER
+    ph = cfg.get("web_pass_hash") or _pw_hash(WEB_PASS)
+    return user, ph
+
+
+def auth_ok(username: str, password: str) -> bool:
+    user, ph = get_auth()
+    return username == user and hmac.compare_digest(ph, _pw_hash(password))
+
+
 def is_logged_in(req: Request) -> bool:
     tok = req.cookies.get("sid") or ""
     if ":" not in tok:
         return False
     user, sig = tok.split(":", 1)
-    return user == WEB_USER and _verify(sig, user)
+    if user != get_auth()[0] or not _verify(sig, user):
+        return False
+    # 改密后旧 cookie 自动失效
+    ts = req.cookies.get("pwstamp") or ""
+    return hmac.compare_digest(ts, get_auth()[1][:16])
 
 
 def login_page(msg=""):
@@ -311,9 +332,10 @@ def login_get():
 
 @app.post("/login")
 def login_post(username: str = Form(...), password: str = Form(...)):
-    if username == WEB_USER and password == WEB_PASS:
+    if auth_ok(username, password):
         resp = RedirectResponse("/", status_code=302)
         resp.set_cookie("sid", f"{username}:{_sign(username)}", max_age=7 * 86400, httponly=True)
+        resp.set_cookie("pwstamp", get_auth()[1][:16], max_age=7 * 86400, httponly=True)
         return resp
     return HTMLResponse(login_page("用户名或密码错误"))
 
@@ -341,6 +363,26 @@ async def api_config(req: Request):
                 upd[k] = 0
     save_config(upd)
     return {"ok": True, "config": load_config()}
+
+
+@app.post("/api/password")
+async def api_password(req: Request):
+    if not is_logged_in(req):
+        return JSONResponse({"ok": False, "msg": "未登录"}, status_code=401)
+    data = await req.json()
+    old = data.get("old_password", "")
+    new = data.get("new_password", "")
+    if not auth_ok(get_auth()[0], old):
+        return {"ok": False, "msg": "当前密码不正确"}
+    if len(new) < 4:
+        return {"ok": False, "msg": "新密码至少 4 位"}
+    cfg = load_json(WEBJSON, {})
+    cfg["web_user"] = get_auth()[0]
+    cfg["web_pass_hash"] = _pw_hash(new)
+    WEBJSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+    resp = JSONResponse({"ok": True, "msg": "密码已修改，旧登录全部失效"})
+    resp.set_cookie("pwstamp", cfg["web_pass_hash"][:16], max_age=7 * 86400, httponly=True)
+    return resp
 
 
 @app.get("/api/config")
@@ -476,7 +518,16 @@ button.ghost{{background:#334155}}
 <button class="ghost" onclick="save(true)">保存自定义内容</button></div>
 </div>
 
-<div class="card"><h2>3. 状态</h2>
+<div class="card"><h2>3. 修改后台密码</h2>
+<div class="row">
+<div><label>当前密码</label><input type="password" id="old_password" placeholder="当前密码"></div>
+<div><label>新密码</label><input type="password" id="new_password" placeholder="至少 4 位"></div>
+</div>
+<div style="margin-top:12px"><button onclick="chpw()">修改密码</button></div>
+<div class="out" id="pmsg" style="margin-top:12px">改完立即生效，下次登录用新密码</div>
+</div>
+
+<div class="card"><h2>4. 状态</h2>
 <div class="status">最后已推送消息 ID: <b>{st.get('last_id',0)}</b> · 已推送记录: <b>{len(sent)}</b> 条 · 最近一轮: <b>{relay.last_run or '-'}</b></div>
 </div>
 </main>
@@ -490,6 +541,7 @@ async function save(silent){{const d=await post('/api/config',collect());show(d.
 async function testConn(){{const d=await post('/api/test',collect());show(d.msg+ (d.bot?' (@'+d.bot+')':''))}}
 async function runNow(){{const d=await post('/api/run');show(d.msg+(d.last_error?' | 最近错误: '+d.last_error:''))}}
 async function preview(){{const d=await post('/api/preview',collect());if(d.ok){{document.getElementById('preview').textContent=(d.content||'')+'\\n\\n[post_id='+d.post_id+']'}}else document.getElementById('preview').textContent='预览失败: '+d.msg}}
+async function chpw(){{const d=await post('/api/password',{{old_password:document.getElementById('old_password').value,new_password:document.getElementById('new_password').value}});document.getElementById('pmsg').textContent=d.msg}}
 async function refresh(){{try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok)document.getElementById('stat').textContent='最近一轮 '+(d.last_run||'-')+' · 已推送 '+d.sent_count+' 条'}}catch(e){{}}}}
 refresh(); setInterval(refresh, 15000);
 </script></body></html>"""
