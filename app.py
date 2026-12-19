@@ -58,6 +58,12 @@ TASK_DEFAULTS = {
     "max_links_per_msg": 0,
     "forward_media": False,
     "max_age_days": 0,
+    "ai_comment": False,
+    "ai_prompt": "用一句简短自然的中文评论这条内容（15~30字，口语化，不夸张，不加引号）",
+    "llm_base": "https://api.openai.com/v1",
+    "llm_key": "",
+    "llm_model": "gpt-4o-mini",
+    "ad_text": "",
 }
 
 
@@ -480,6 +486,62 @@ def send_media(token, chat_id, url, caption, kind):
         del data
 
 
+
+
+def ai_comment(text, t):
+    """用 OpenAI 兼容接口给内容生成一条短评。失败返回空串（不影响转发）。"""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    base = (t.get("llm_base") or "https://api.openai.com/v1").rstrip("/")
+    key = t.get("llm_key") or ""
+    model = t.get("llm_model") or "gpt-4o-mini"
+    if not key:
+        return ""
+    prompt = t.get("ai_prompt") or "用一句简短自然的中文评论这条内容"
+    try:
+        r = requests.post(base + "/chat/completions",
+                          headers={"Authorization": "Bearer " + key,
+                                   "Content-Type": "application/json"},
+                          json={"model": model,
+                                "max_tokens": 120,
+                                "temperature": 0.9,
+                                "messages": [{"role": "system", "content": prompt},
+                                             {"role": "user", "content": text[:1500]}]},
+                          timeout=30)
+        j = r.json()
+        msg = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return msg.strip().strip('"').strip()
+    except Exception as e:
+        log.warning("AI 评论失败: %s", e)
+        return ""
+
+
+def compose_caption(original, t, is_caption=False):
+    """原文 + AI 点评 + 广告文案。AI 关闭或失败时退化为 原文+广告。"""
+    orig = (original or "").strip()
+    ad = (t.get("ad_text") or "").strip()
+    ai = ""
+    if t.get("ai_comment"):
+        # 原文为空（纯视频/图片帖）时也能点评，用兜底描述
+        ai = ai_comment(orig or "一条视频/图片内容（无文字说明）", t)
+    ai_part = ("【点评】" + ai) if ai else ""
+    if is_caption:
+        # 媒体 caption 上限 1024：超了先保广告、再保点评，原文做头部截断
+        out = "\n\n".join(p for p in (orig, ai_part, ad) if p)
+        if len(out) > 1024:
+            tail = "\n\n".join(p for p in (ai_part, ad) if p)
+            if len(tail) > 1024:
+                out = tail[:1024]
+            else:
+                budget = 1024 - len(tail) - (2 if tail else 0)
+                head = orig[:budget] if (budget > 0 and orig) else ""
+                out = "\n\n".join(p for p in (head, tail) if p)
+        return out
+    # 链接文本消息：原文 + 点评 + 广告（不限长）
+    return "\n\n".join(p for p in (orig, ai_part, ad) if p)
+
+
 # ---------------- 轮询 ----------------
 class TaskRunner:
     def __init__(self, task_id):
@@ -565,8 +627,8 @@ class TaskRunner:
                     if mkey not in media_done:
                         pending.append((mkey, kind, url))
                 media_failed = False
+                cap = compose_caption(m["text"], t, is_caption=True) if pending else ""
                 for mkey, kind, url in pending:
-                    cap = m["text"] or ""
                     ok, info = send_media(token, chat_id, url, cap, kind)
                     if ok:
                         sent_ok = True
@@ -583,6 +645,10 @@ class TaskRunner:
                 if pending and not any(mk in media_done for mk, _, _ in pending) and not media_done:
                     sent_ok = False  # 整条一个都没发出去 → 下次重试
             content = build_content(links, t)
+            if content and (t.get("ai_comment") or (t.get("ad_text") or "").strip()):
+                extra = compose_caption(m["text"], t)
+                if extra:
+                    content = content + "\n\n" + extra
             if content:
                 ok, info = send_message(token, chat_id, content)
                 if ok:
@@ -840,8 +906,10 @@ async def api_preview(req: Request):
         last = rich[-1]
         pid, links = last["pid"], last["links"]
         content = build_content(links, cfg)
+        cap = compose_caption(last.get("text"), cfg, is_caption=True)
         return {"ok": True, "post_id": pid, "links": links,
-                "content": content or "(过滤后为空, 不会发送)"}
+                "content": content or "(过滤后为空, 不会发送)",
+                "caption": cap or "(无媒体文案)"}
     except Exception as e:
         return {"ok": False, "msg": str(e)}
 
@@ -986,6 +1054,7 @@ def render_task_editor(task_id):
     chk1 = "checked" if c.get("forward_enabled") else ""
     chk2 = "checked" if c.get("dedupe") else ""
     chk3 = "checked" if c.get("forward_media") else ""
+    chk4 = "checked" if c.get("ai_comment") else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{e(title)} - Proxy Relay</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>{COMMON_CSS}</style></head><body>
@@ -1007,6 +1076,14 @@ def render_task_editor(task_id):
 <div class="chk"><input type="checkbox" id="dedupe" {chk2}><label style="margin:0">去重（同一 post 只发一次）</label></div>
 <div class="chk"><input type="checkbox" id="forward_media" {chk3}><label style="margin:0">转发视频/图片（下载后立即上传，不缓存、不留文件；超过 50MB 跳过）</label></div>
 <label>只抓最近 N 天（0=不限；1=只抓最新一天，按帖子发布时间算）</label><input type="number" id="max_age_days" value="{e(c.get('max_age_days'))}" min="0">
+<div class="chk"><input type="checkbox" id="ai_comment" {chk4}><label style="margin:0">AI 自动评论（OpenAI 兼容接口，给每条内容生成一句短评）</label></div>
+<div class="row">
+<div><label>LLM 接口地址</label><input type="text" id="llm_base" value="{e(c.get('llm_base'))}" placeholder="https://api.openai.com/v1"></div>
+<div><label>LLM 模型</label><input type="text" id="llm_model" value="{e(c.get('llm_model'))}"></div>
+</div>
+<label>LLM API Key</label><input type="password" id="llm_key" value="{e(c.get('llm_key'))}">
+<label>AI 评论提示词</label><textarea id="ai_prompt">{e(c.get('ai_prompt'))}</textarea>
+<label>广告/引流文案（拼接在评论之后，支持换行）</label><textarea id="ad_text">{e(c.get('ad_text'))}</textarea>
 </div>
 
 <div class="card"><h2>2. 内容自定义</h2>
@@ -1038,14 +1115,14 @@ def render_task_editor(task_id):
 const TID=document.getElementById('task_id').value;
 document.getElementById('delbtn').style.display=TID?'inline-block':'none';
 const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg','max_age_days',
-            'forward_enabled','dedupe','forward_media','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
+            'forward_enabled','dedupe','forward_media','ai_comment','llm_base','llm_model','llm_key','ai_prompt','ad_text','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
 async function post(u,b){{const r=await fetch(u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b||{{}})}});return r.json()}}
 function val(id){{const el=document.getElementById(id);if(!el)return '';return el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}
 function collect(){{const o={{}};if(TID)o.id=TID;for(const k of COLS)o[k]=val(k);return o}}
 function show(t){{document.getElementById('msg').textContent=t}}
 async function save(){{const d=await post('/api/task',collect());if(d.ok){{show('已保存');location.href='/'}}else show('保存失败: '+d.msg)}}
 async function test(){{show('测试中...');const d=await post('/api/test',collect());show((d.ok?'OK: ':'失败: ')+d.msg+(d.bot?' (@'+d.bot+')':''))}}
-async function preview(){{show('抓取中...');const d=await post('/api/preview',collect());if(d.ok){{show('预览(不会真的发送, post_id='+d.post_id+'):\\n'+d.content)}}else show('预览失败: '+d.msg)}}
+async function preview(){{show('抓取中...');const d=await post('/api/preview',collect());if(d.ok){{show('预览(不会真的发送, post_id='+d.post_id+'):\\n'+d.content+(d.caption?'\\n---\\n媒体文案:\\n'+d.caption:''))}}else show('预览失败: '+d.msg)}}
 async function run(){{let d;if(TID){{d=await post('/api/run',{{id:TID}})}}else{{d=await post('/api/run',{{}})}}show((d.ok?'':'失败: ')+d.msg+(d.last_error?' | 最近错误: '+d.last_error:''))}}
 async function del(){{if(!confirm('确定删除这个任务吗？该任务的发送记录和进度也会一并删除。'))return;const d=await post('/api/task/delete',{{id:TID}});if(d.ok){{location.href='/'}}else show('删除失败: '+d.msg)}}
 async function refresh(){{if(!TID)return;try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok){{const t=d.tasks.find(x=>x.id===TID);if(t)document.getElementById('lastinfo').textContent='已推送 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近发 '+(t.last_run||'-')+' · 最近查 '+(t.last_check||'-')+(t.last_error?' · 错误: '+t.last_error:'')}}}}catch(e){{}}}}
