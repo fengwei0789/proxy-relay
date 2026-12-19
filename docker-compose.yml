@@ -6,6 +6,7 @@ services:
     container_name: tg-proxy-relay
     restart: unless-stopped
     env_file: .env
+    mem_limit: 256m
     ports:
       - "8081:8080"      # 宿主机 8081 -> 容器 8080（甲骨文 8080 已被旧 bot 占用）
     volumes:
