@@ -57,6 +57,7 @@ TASK_DEFAULTS = {
     "dedupe": True,
     "max_links_per_msg": 0,
     "forward_media": False,
+    "max_age_days": 0,
 }
 
 
@@ -101,7 +102,7 @@ def load_config():
         m = {"id": t.get("id") or uuid.uuid4().hex[:8]}
         for k, dv in TASK_DEFAULTS.items():
             m[k] = t.get(k, dv)
-        for k in ("poll_interval", "max_links_per_msg"):
+        for k in ("poll_interval", "max_links_per_msg", "max_age_days"):
             try:
                 m[k] = int(m.get(k) or 0)
             except Exception:
@@ -136,7 +137,7 @@ def upsert_task(task_id, data):
         if k in data:
             target[k] = data[k]
     # 数值字段：只有本次请求传了才更新（编辑时传部分字段不会把未传的归零）
-    for k in ("poll_interval", "max_links_per_msg"):
+    for k in ("poll_interval", "max_links_per_msg", "max_age_days"):
         if k in data:
             try:
                 target[k] = int(data[k] or 0)
@@ -392,6 +393,7 @@ VIDEO_RE = re.compile(r'<video[^>]+src="([^"]+)"')
 PHOTO_RE = re.compile(r"background-image:url\('(https?://[^']+)'\)")
 VIDEO_THUMB_RE = re.compile(r'tgme_widget_message_video_thumb"[^>]*background-image:url\(\'([^\']+)\'\)')
 TEXT_RE = re.compile(r'js-message_text[^>]*>(.*?)</div>', re.S)
+TIME_RE = re.compile(r'<time[^>]+datetime="([^"]+)"')
 
 
 def _strip_tags(fragment):
@@ -426,8 +428,15 @@ def parse_rich(page_html):
                 photos.append(ph)
         tm = TEXT_RE.search(u)
         text = _strip_tags(tm.group(1)) if tm else ""
+        dt = TIME_RE.search(b)
+        posted = 0
+        if dt:
+            try:
+                posted = int(datetime.fromisoformat(dt.group(1)).timestamp())
+            except Exception:
+                posted = 0
         out.append({"pid": pid, "links": links, "videos": videos,
-                    "photos": photos, "text": text})
+                    "photos": photos, "text": text, "ts": posted})
     out.sort(key=lambda x: x["pid"])
     return out
 
@@ -534,22 +543,45 @@ class TaskRunner:
             links = m["links"]
             if pid <= last_id:
                 continue
+            # 时间窗口：只抓最近 N 天（0=不限），超窗的直接跳过（推进 last_id）
+            max_age = int(t.get("max_age_days") or 0)
+            if max_age > 0 and m.get("ts"):
+                if time.time() - m["ts"] > max_age * 86400:
+                    last_id = pid
+                    continue
             if t.get("dedupe", True) and str(pid) in mine:
                 last_id = pid
                 continue
             sent_ok = False
-            # 媒体转发（视频/图片）+ 原文，纯媒体 post 也能发出去
+            # 一条 post 内所有媒体（视频在前、图片在后，保持原顺序），整组连续发送
             if t.get("forward_media"):
                 media_list = [("video", v) for v in m["videos"]] + [("photo", ph) for ph in m["photos"]]
-                for kind, url in media_list[:4]:
+                media_done = mine.get("m_%s" % pid)
+                if not isinstance(media_done, dict):
+                    media_done = {}
+                pending = []
+                for idx, (kind, url) in enumerate(media_list):
+                    mkey = "%d_%s" % (idx, hashlib.sha1(url.encode()).hexdigest()[:10])
+                    if mkey not in media_done:
+                        pending.append((mkey, kind, url))
+                media_failed = False
+                for mkey, kind, url in pending:
                     cap = m["text"] or ""
                     ok, info = send_media(token, chat_id, url, cap, kind)
                     if ok:
                         sent_ok = True
+                        media_done[mkey] = int(time.time())
                         log.info("[%s] 已推送 %s post=%s", self.task_id, kind, pid)
                     else:
                         self.last_error = str(info)
+                        media_failed = True
                         log.warning("[%s] %s 发送失败 post=%s: %s", self.task_id, kind, pid, info)
+                        break  # 失败的这条及后面的留到下次 tick 重试（已成功的不再重发）
+                if media_done:
+                    mine["m_%s" % pid] = media_done
+                    changed = True
+                if pending and not any(mk in media_done for mk, _, _ in pending) and not media_done:
+                    sent_ok = False  # 整条一个都没发出去 → 下次重试
             content = build_content(links, t)
             if content:
                 ok, info = send_message(token, chat_id, content)
@@ -805,7 +837,8 @@ async def api_preview(req: Request):
         rich = parse_rich(page)
         if not rich:
             return {"ok": False, "msg": "未解析到消息"}
-        pid, links = msgs[-1]
+        last = rich[-1]
+        pid, links = last["pid"], last["links"]
         content = build_content(links, cfg)
         return {"ok": True, "post_id": pid, "links": links,
                 "content": content or "(过滤后为空, 不会发送)"}
@@ -829,6 +862,7 @@ def api_status(req: Request):
                     "target_chat_id": t.get("target_chat_id"),
                     "forward_enabled": t.get("forward_enabled"),
                     "forward_media": t.get("forward_media"),
+                    "max_age_days": t.get("max_age_days"),
                     "last_id": (st.get(tid) or {}).get("last_id", 0),
                     "sent_count": len(sent.get(tid) or {}) if isinstance(sent.get(tid), dict) else 0,
                     "last_run": r.last_run if r else None,
@@ -972,6 +1006,7 @@ def render_task_editor(task_id):
 <div class="chk"><input type="checkbox" id="forward_enabled" {chk1}><label style="margin:0">启用转发（关掉只是暂停，不删数据）</label></div>
 <div class="chk"><input type="checkbox" id="dedupe" {chk2}><label style="margin:0">去重（同一 post 只发一次）</label></div>
 <div class="chk"><input type="checkbox" id="forward_media" {chk3}><label style="margin:0">转发视频/图片（下载后立即上传，不缓存、不留文件；超过 50MB 跳过）</label></div>
+<label>只抓最近 N 天（0=不限；1=只抓最新一天，按帖子发布时间算）</label><input type="number" id="max_age_days" value="{e(c.get('max_age_days'))}" min="0">
 </div>
 
 <div class="card"><h2>2. 内容自定义</h2>
@@ -1002,7 +1037,7 @@ def render_task_editor(task_id):
 <script>
 const TID=document.getElementById('task_id').value;
 document.getElementById('delbtn').style.display=TID?'inline-block':'none';
-const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg',
+const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg','max_age_days',
             'forward_enabled','dedupe','forward_media','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
 async function post(u,b){{const r=await fetch(u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b||{{}})}});return r.json()}}
 function val(id){{const el=document.getElementById(id);if(!el)return '';return el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}
