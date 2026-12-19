@@ -205,6 +205,84 @@ def send_message(token, chat_id, text):
     return bool(r.get("ok")), (r.get("description") or r)
 
 
+# ---------------- 私聊查询 (/id) ----------------
+ID_HELP = ("用法：\n"
+           "/id @newsoh  ── 查频道/群的数字 ID\n"
+           "/id -100xxxxxxxxxx  ── 反查名字\n"
+           "也可以直接发 t.me/newsoh 链接")
+
+
+def parse_id_query(text):
+    """从 /id 后面的参数里剥出目标（username 或数字 id）。"""
+    arg = (text or "").strip()
+    m = re.match(r"^/id(?:@\w+)?\s*(.*)$", arg, re.S)
+    if m:
+        arg = m.group(1)
+    arg = arg.strip()
+    m = re.search(r"t\.me/(?:s/)?([A-Za-z0-9_+\-]+)", arg)
+    if m and not re.match(r"^[-+]?\d+$", arg):
+        return m.group(1)
+    arg = arg.strip().strip("@").split()[0] if arg else ""
+    return arg
+
+
+def format_chat_info(res):
+    kind = {"channel": "频道", "supergroup": "超级群", "group": "群", "private": "私聊", "bot": "机器人"}.get(
+        res.get("type"), res.get("type") or "未知")
+    lines = [f"类型：{kind}",
+             f"数字 ID：{res.get('id')}",
+             f"名称：{res.get('title') or res.get('username') or res.get('first_name') or '-'}"]
+    if res.get("username"):
+        lines.append(f"用户名：@{res['username']}")
+    if res.get("members_count") is not None:
+        lines.append(f"成员数：{res['members_count']}")
+    if res.get("description"):
+        lines.append("简介：" + str(res["description"]).replace("\n", " ")[:200])
+    return "\n".join(lines)
+
+
+def handle_chat_id_query(token, chat_id, text):
+    """处理 /id 查询；返回 None 表示这条消息不是查询请求。"""
+    raw = (text or "").strip()
+    if not (raw.startswith("/id") or "t.me/" in raw):
+        return None
+    q = parse_id_query(raw)
+    if not q:
+        send_message(token, chat_id, ID_HELP)
+        return True
+    res = tg_get(token, "getChat", {"chat_id": q})
+    if res.get("ok"):
+        send_message(token, chat_id, format_chat_info(res.get("result") or {}))
+    else:
+        send_message(token, chat_id, f"查不到 {q}：{res.get('description') or res}")
+    return True
+
+
+def poll_commands(token, offset):
+    """拉一次 bot 私聊/群消息，返回新的 offset。"""
+    try:
+        r = tg_get(token, "getUpdates",
+                   {"offset": offset, "timeout": 0, "allowed_updates": json.dumps(["message"])})
+    except Exception as e:
+        log.warning("getUpdates 异常: %s", e)
+        return offset
+    if not r.get("ok"):
+        return offset
+    for u in r.get("result") or []:
+        offset = max(offset, int(u.get("update_id") or 0) + 1)
+        msg = u.get("message") or u.get("channel_post") or {}
+        chat = msg.get("chat") or {}
+        cid = chat.get("id")
+        text = msg.get("text") or msg.get("caption") or ""
+        if cid is None or not text:
+            continue
+        try:
+            handle_chat_id_query(token, cid, text)
+        except Exception as e:
+            log.warning("处理 /id 失败: %s", e)
+    return offset
+
+
 # ---------------- 抓取 & 解析 ----------------
 def fetch_page(source):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
@@ -274,10 +352,15 @@ class TaskRunner:
         self.task_id = task_id
         self.last_run = None
         self.last_error = ""
+        self.last_check = None
         self._stop = threading.Event()
 
     def stop(self):
         self._stop.set()
+
+    def alive(self):
+        th = getattr(self, "_thread", None)
+        return bool(th and th.is_alive())
 
     def run_forever(self):
         while not self._stop.is_set():
@@ -290,6 +373,7 @@ class TaskRunner:
             self._stop.wait(max(10, int(t.get("poll_interval") or 90)))
 
     def tick(self):
+        self.last_check = datetime.now().isoformat(timespec="seconds")
         t = get_task(self.task_id)
         if not t:
             self.last_error = "任务不存在"
@@ -299,6 +383,15 @@ class TaskRunner:
         token = t.get("bot_token") or ENV_TOKEN
         chat_id = t.get("target_chat_id") or ENV_CHAT_ID
         source = t.get("source_channel") or ENV_SOURCE
+        if token:
+            # bot 私聊命令（/id 查询），在转发逻辑之前先处理
+            key = hashlib.sha1(token.encode()).hexdigest()[:12]
+            st = load_state()
+            off = int(st.get("_upd_" + key) or 0)
+            new_off = poll_commands(token, off)
+            if new_off != off:
+                st["_upd_" + key] = new_off
+                save_state(st)
         if not token or not chat_id or not source:
             self.last_error = "缺少 token/chat/source 配置"
             return
@@ -347,7 +440,9 @@ runners = {}
 def _start_runner(task_id):
     r = TaskRunner(task_id)
     runners[task_id] = r
-    threading.Thread(target=r.run_forever, daemon=True).start()
+    th = threading.Thread(target=r.run_forever, daemon=True)
+    r._thread = th
+    th.start()
     return r
 
 
@@ -591,6 +686,8 @@ def api_status(req: Request):
                     "last_id": (st.get(tid) or {}).get("last_id", 0),
                     "sent_count": len(sent.get(tid) or {}) if isinstance(sent.get(tid), dict) else 0,
                     "last_run": r.last_run if r else None,
+                    "last_check": r.last_check if r else None,
+                    "alive": bool(r and r.alive()),
                     "last_error": r.last_error if r else ""})
     return {"ok": True, "tasks": out, "username": get_auth()[0]}
 
@@ -668,7 +765,7 @@ def render_console():
 <div class="out" id="pmsg" style="margin-top:12px">改完立即生效，旧登录全部失效</div>
 </div>
 <div class="card"><h2>说明</h2>
-<div class="status">每条任务 = 一个源频道 → 一个目标群/频道，各用各自的 Bot Token 发送，互不影响。想转发别的频道，点「新建任务」即可，不用改 .env、不用重启。</div>
+<div class="status">每条任务 = 一个源频道 → 一个目标群/频道，各用各自的 Bot Token 发送，互不影响。想转发别的频道，点「新建任务」即可，不用改 .env、不用重启。<br>私聊任一条任务的 Bot 发送 <b>/id @频道</b>（或 t.me 链接）即可查询数字 ID，发 <b>/id -100xxxx</b> 可反查名字。</div>
 </div>
 </main>
 <script>
@@ -686,7 +783,7 @@ async function load(){
     const div=document.createElement('div'); div.className='task-row';
     div.innerHTML='<div><div class="task-name">'+esc(t.name)
       +' <span class="status">'+(t.forward_enabled?'运行中':'已暂停')+'</span></div><div class="task-meta">@'+esc(t.source_channel)+' → '+esc(String(t.target_chat_id||'(未填)'))
-      +' · 已推 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近 '+(t.last_run||'-')
+      +' · 已推 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近发 '+(t.last_run||'-')+' · 最近查 '+(t.last_check||'-')
       +(t.last_error?' · <span style="color:#f87171">'+esc(t.last_error)+'</span>':'')+'</div></div>'
       +`<div class="btns"><a class="ghost" href="/task/${t.id}">编辑</a>`
       +`<button class="ghost" onclick="runNow('${t.id}')">立即执行</button></div>`;
@@ -767,7 +864,7 @@ async function test(){{show('测试中...');const d=await post('/api/test',colle
 async function preview(){{show('抓取中...');const d=await post('/api/preview',collect());if(d.ok){{show('预览(不会真的发送, post_id='+d.post_id+'):\\n'+d.content)}}else show('预览失败: '+d.msg)}}
 async function run(){{let d;if(TID){{d=await post('/api/run',{{id:TID}})}}else{{d=await post('/api/run',{{}})}}show((d.ok?'':'失败: ')+d.msg+(d.last_error?' | 最近错误: '+d.last_error:''))}}
 async function del(){{if(!confirm('确定删除这个任务吗？该任务的发送记录和进度也会一并删除。'))return;const d=await post('/api/task/delete',{{id:TID}});if(d.ok){{location.href='/'}}else show('删除失败: '+d.msg)}}
-async function refresh(){{if(!TID)return;try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok){{const t=d.tasks.find(x=>x.id===TID);if(t)document.getElementById('lastinfo').textContent='已推送 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近 '+(t.last_run||'-')+(t.last_error?' · 错误: '+t.last_error:'')}}}}catch(e){{}}}}
+async function refresh(){{if(!TID)return;try{{const r=await fetch('/api/status');const d=await r.json();if(d.ok){{const t=d.tasks.find(x=>x.id===TID);if(t)document.getElementById('lastinfo').textContent='已推送 '+t.sent_count+' 条 · last_id='+t.last_id+' · 最近发 '+(t.last_run||'-')+' · 最近查 '+(t.last_check||'-')+(t.last_error?' · 错误: '+t.last_error:'')}}}}catch(e){{}}}}
 refresh(); setInterval(refresh,10000);
 </script></body></html>"""
 
