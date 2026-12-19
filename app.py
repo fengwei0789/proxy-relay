@@ -509,14 +509,27 @@ def send_media(token, chat_id, url, caption, kind):
 
 
 
+_AD_RE = re.compile(r"\[([^\[\]\n]+)\]\(\s*(https?://[^\s)]+)\s*\)")
+# 裸链接：Markdown 链接之外的 http(s)，吃掉中文全角/半角括号包围写法
+_URL_RE = re.compile(r"\(?(https?://[^\s()<>\u4e00-\u9fff]+)\)?")
+
+
 def esc_text(x):
     """把源帖纯文本转义成 Telegram HTML 安全文本（保留换行）。"""
     return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-_AD_RE = re.compile(r"\[([^\[\]\n]+)\]\(\s*(https?://[^\s)]+)\s*\)")
-# 裸链接：Markdown 链接之外的 http(s)，吃掉中文全角/半角括号包围写法
-_URL_RE = re.compile(r"\(?(https?://[^\s()<>\u4e00-\u9fff]+)\)?")
+def linkify_esc(text):
+    """转义文本，同时把裸 URL 变成可点击 <a>（先匹配原 URL 再转义，避免 &amp; 吞掉后面的内容）。"""
+    out = []
+    pos = 0
+    for m in _URL_RE.finditer(text or ""):
+        u = esc_text(m.group(1))
+        out.append(esc_text(text[pos:m.start()]).rstrip("("))
+        out.append('<a href="' + u + '">' + u + '</a>')
+        pos = m.end()
+    out.append(esc_text((text or "")[pos:]))
+    return "".join(out)
 
 
 def parse_ad_text(raw):
@@ -524,14 +537,16 @@ def parse_ad_text(raw):
     raw = (raw or "").strip()
     if not raw:
         return ""
-    s = esc_text(raw)
-    s = _AD_RE.sub(lambda m: '<a href="%s">%s</a>' % (m.group(2), m.group(1)), s)
-    # 剩余裸链接（跳过已在 <a> 里的）
-    parts = re.split(r'(<a [^>]*>.*?</a>)', s)
-    for i in range(0, len(parts), 2):
-        parts[i] = _URL_RE.sub(lambda m: '<a href="%s">%s</a>' % (m.group(1), m.group(1)), parts[i])
-    s = "".join(parts)
-    return s
+    # 先处理 [文字](链接)，再从剩余文本里找裸链接；已生成 <a> 的部分占位保护
+    held = []
+    def _mk(m):
+        held.append('<a href="%s">%s</a>' % (esc_text(m.group(2)), esc_text(m.group(1))))
+        return "\x00%d\x00" % (len(held) - 1)
+    s = _AD_RE.sub(_mk, raw)
+    out = linkify_esc(s)
+    for idx, h in enumerate(held):
+        out = out.replace("\x00%d\x00" % idx, h)
+    return out
 
 
 def parse_ai_comment(text):
@@ -572,7 +587,7 @@ def compose_caption(original, t, is_caption=False, ai=None):
     """原文 + AI 点评 + 广告文案（均解析成 Telegram HTML）。AI 关闭/失败时退化为 原文+广告。
     ai 可传入预先算好的点评（避免同一帖多次调 LLM）。"""
     orig = (original or "").strip()
-    orig_html = esc_text(orig)
+    orig_html = linkify_esc(orig)
     ad = (t.get("ad_text") or "").strip()
     ad_html = parse_ad_text(ad)
     if ai is None and t.get("ai_comment"):
@@ -704,11 +719,11 @@ class TaskRunner:
             if content and (t.get("ai_comment") or (t.get("ad_text") or "").strip()):
                 extra = compose_caption(m["text"], t, ai=_ai)
                 if extra:
-                    content = esc_text(content) + "\n\n" + extra
+                    content = linkify_esc(content) + "\n\n" + extra
                 else:
-                    content = esc_text(content)
+                    content = linkify_esc(content)
             elif content:
-                content = esc_text(content)
+                content = linkify_esc(content)
             if content:
                 ok, info = send_message_html(token, chat_id, content)
                 if ok:
