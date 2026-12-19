@@ -209,7 +209,8 @@ def send_message(token, chat_id, text):
 ID_HELP = ("用法：\n"
            "/id @newsoh  ── 查频道/群的数字 ID\n"
            "/id -100xxxxxxxxxx  ── 反查名字\n"
-           "也可以直接发 t.me/newsoh 链接")
+           "直接发 t.me/newsoh 链接也行\n"
+           "把频道里的一条消息转发给 bot（不用命令）也能查出来")
 
 
 def parse_id_query(text):
@@ -241,20 +242,47 @@ def format_chat_info(res):
     return "\n".join(lines)
 
 
-def handle_chat_id_query(token, chat_id, text):
+def _fwd_chat(msg):
+    """从转发消息/被回复消息里取出源 chat 对象（Bot API 7.0 forward_origin 与旧字段都兼容）。"""
+    for key in ("forward_origin", "forward_from_chat"):
+        o = msg.get(key)
+        if isinstance(o, dict):
+            ch = o.get("chat") if key == "forward_origin" else o
+            if isinstance(ch, dict) and ch.get("id") is not None:
+                return ch
+    return None
+
+
+def handle_chat_id_query(token, chat_id, text, msg=None):
     """处理 /id 查询；返回 None 表示这条消息不是查询请求。"""
     raw = (text or "").strip()
-    if not (raw.startswith("/id") or "t.me/" in raw):
+    is_cmd = raw.startswith("/id")
+    if not (is_cmd or "t.me/" in raw):
         return None
+    msg = msg or {}
     q = parse_id_query(raw)
     if not q:
-        send_message(token, chat_id, ID_HELP)
+        # 没带参数：优先看是不是在回复一条转发来的消息
+        rep = msg.get("reply_to_message") or {}
+        ch = _fwd_chat(msg) or _fwd_chat(rep)
+        if ch:
+            send_message(token, chat_id, format_chat_info(ch))
+            return True
+        send_message(token, chat_id, ID_HELP + "\n\n也可以直接把频道的一条消息转发给 bot，或在群/频道里引用一条消息发 /id")
         return True
     res = tg_get(token, "getChat", {"chat_id": q})
     if res.get("ok"):
         send_message(token, chat_id, format_chat_info(res.get("result") or {}))
-    else:
-        send_message(token, chat_id, f"查不到 {q}：{res.get('description') or res}")
+        return True
+    # 公开频道 bot 可能解析不到（如已改名/受限），尝试从转发信息兜底
+    rep = msg.get("reply_to_message") or {}
+    ch = _fwd_chat(msg) or _fwd_chat(rep)
+    if ch:
+        send_message(token, chat_id, format_chat_info(ch))
+        return True
+    send_message(token, chat_id, f"查不到 {q}：{res.get('description') or res}\n\n"
+                                 "试一下：把该频道里任意一条消息转发给 bot（不用输命令），"
+                                 "或直接发 /id（不带参数）；在群里引用一条消息发 /id 也行。")
     return True
 
 
@@ -274,10 +302,19 @@ def poll_commands(token, offset):
         chat = msg.get("chat") or {}
         cid = chat.get("id")
         text = msg.get("text") or msg.get("caption") or ""
-        if cid is None or not text:
+        if cid is None:
+            continue
+        if not text and _fwd_chat(msg) and not msg.get("forward_from_origin_only"):
+            # 直接转发一条消息过来（无文字）→ 查它的来源 ID
+            try:
+                send_message(token, cid, format_chat_info(_fwd_chat(msg)))
+            except Exception as e:
+                log.warning("处理转发查 ID 失败: %s", e)
+            continue
+        if not text:
             continue
         try:
-            handle_chat_id_query(token, cid, text)
+            handle_chat_id_query(token, cid, text, msg)
         except Exception as e:
             log.warning("处理 /id 失败: %s", e)
     return offset
