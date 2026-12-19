@@ -463,6 +463,18 @@ def download_media(url, max_bytes=None):
     return bytes(buf), len(buf)
 
 
+def send_message_html(token, chat_id, text):
+    """发 HTML 正文消息；HTML 被 Telegram 拒绝时退回纯文本再试一次。"""
+    r = tg_post(token, "sendMessage",
+                {"chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+                 "parse_mode": "HTML"})
+    if not r.get("ok") and "parse" in (r.get("description") or "").lower():
+        plain = _TAG_RE.sub("", text)
+        r = tg_post(token, "sendMessage",
+                    {"chat_id": chat_id, "text": plain, "disable_web_page_preview": True})
+    return bool(r.get("ok")), (r.get("description") or r)
+
+
 def send_media(token, chat_id, url, caption, kind):
     """下载后立即上传，内存里用完就丢，不占磁盘。"""
     try:
@@ -475,10 +487,19 @@ def send_media(token, chat_id, url, caption, kind):
     field = "video" if kind == "video" else "photo"
     try:
         files = {field: (f"media.{ 'mp4' if kind == 'video' else 'jpg' }", data)}
+        payload = {"chat_id": chat_id, "parse_mode": "HTML"}
+        if caption:
+            payload["caption"] = caption[:1024]
         r = requests.post(f"https://api.telegram.org/bot{token}/{method}",
-                          data={"chat_id": chat_id, "caption": (caption or "")[:1024]},
+                          data=payload,
                           files=files, timeout=180)
         j = r.json()
+        if not j.get("ok") and caption and "parse" in (j.get("description") or "").lower():
+            # HTML 解析失败（原文含未转义的 < &）→ 退回纯文本 caption
+            payload = {"chat_id": chat_id, "caption": _TAG_RE.sub("", caption)[:1024]}
+            r = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                              data=payload, files=files, timeout=180)
+            j = r.json()
         return bool(j.get("ok")), (j.get("description") or "ok")
     except Exception as e:
         return False, f"上传失败: {e}"
@@ -486,6 +507,36 @@ def send_media(token, chat_id, url, caption, kind):
         del data
 
 
+
+
+def esc_text(x):
+    """把源帖纯文本转义成 Telegram HTML 安全文本（保留换行）。"""
+    return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+_AD_RE = re.compile(r"\[([^\[\]\n]+)\]\(\s*(https?://[^\s)]+)\s*\)")
+# 裸链接：Markdown 链接之外的 http(s)，吃掉中文全角/半角括号包围写法
+_URL_RE = re.compile(r"\(?(https?://[^\s()<>\u4e00-\u9fff]+)\)?")
+
+
+def parse_ad_text(raw):
+    """把文案解析成 Telegram HTML：支持 [文字](链接) 可点击、裸链接自动变可点击（含「优惠购(http://...)」这种写法）、换行保留。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    s = esc_text(raw)
+    s = _AD_RE.sub(lambda m: '<a href="%s">%s</a>' % (m.group(2), m.group(1)), s)
+    # 剩余裸链接（跳过已在 <a> 里的）
+    parts = re.split(r'(<a [^>]*>.*?</a>)', s)
+    for i in range(0, len(parts), 2):
+        parts[i] = _URL_RE.sub(lambda m: '<a href="%s">%s</a>' % (m.group(1), m.group(1)), parts[i])
+    s = "".join(parts)
+    return s
+
+
+def parse_ai_comment(text):
+    """AI 回复解析成 HTML：支持 [文字](链接) / Markdown 链接自动变可点击 / 裸链接自动变链接，换行保留。"""
+    return parse_ad_text(text)
 
 
 def ai_comment(text, t):
@@ -511,35 +562,38 @@ def ai_comment(text, t):
                           timeout=30)
         j = r.json()
         msg = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        return msg.strip().strip('"').strip()
+        return parse_ai_comment(msg.strip().strip('"').strip())
     except Exception as e:
         log.warning("AI 评论失败: %s", e)
         return ""
 
 
-def compose_caption(original, t, is_caption=False):
-    """原文 + AI 点评 + 广告文案。AI 关闭或失败时退化为 原文+广告。"""
+def compose_caption(original, t, is_caption=False, ai=None):
+    """原文 + AI 点评 + 广告文案（均解析成 Telegram HTML）。AI 关闭/失败时退化为 原文+广告。
+    ai 可传入预先算好的点评（避免同一帖多次调 LLM）。"""
     orig = (original or "").strip()
+    orig_html = esc_text(orig)
     ad = (t.get("ad_text") or "").strip()
-    ai = ""
-    if t.get("ai_comment"):
+    ad_html = parse_ad_text(ad)
+    if ai is None and t.get("ai_comment"):
         # 原文为空（纯视频/图片帖）时也能点评，用兜底描述
         ai = ai_comment(orig or "一条视频/图片内容（无文字说明）", t)
+    ai = ai or ""
     ai_part = ("【点评】" + ai) if ai else ""
     if is_caption:
         # 媒体 caption 上限 1024：超了先保广告、再保点评，原文做头部截断
-        out = "\n\n".join(p for p in (orig, ai_part, ad) if p)
+        out = "\n\n".join(p for p in (orig_html, ai_part, ad_html) if p)
         if len(out) > 1024:
-            tail = "\n\n".join(p for p in (ai_part, ad) if p)
+            tail = "\n\n".join(p for p in (ai_part, ad_html) if p)
             if len(tail) > 1024:
                 out = tail[:1024]
             else:
                 budget = 1024 - len(tail) - (2 if tail else 0)
-                head = orig[:budget] if (budget > 0 and orig) else ""
+                head = orig_html[:budget] if (budget > 0 and orig_html) else ""
                 out = "\n\n".join(p for p in (head, tail) if p)
         return out
     # 链接文本消息：原文 + 点评 + 广告（不限长）
-    return "\n\n".join(p for p in (orig, ai_part, ad) if p)
+    return "\n\n".join(p for p in (orig_html, ai_part, ad_html) if p)
 
 
 # ---------------- 轮询 ----------------
@@ -615,6 +669,8 @@ class TaskRunner:
                 last_id = pid
                 continue
             sent_ok = False
+            # 每帖只调一次 LLM，媒体 caption 和链接正文共用
+            _ai = ai_comment(m["text"] or "一条视频/图片内容（无文字说明）", t) if t.get("ai_comment") else ""
             # 一条 post 内所有媒体（视频在前、图片在后，保持原顺序），整组连续发送
             if t.get("forward_media"):
                 media_list = [("video", v) for v in m["videos"]] + [("photo", ph) for ph in m["photos"]]
@@ -627,7 +683,7 @@ class TaskRunner:
                     if mkey not in media_done:
                         pending.append((mkey, kind, url))
                 media_failed = False
-                cap = compose_caption(m["text"], t, is_caption=True) if pending else ""
+                cap = compose_caption(m["text"], t, is_caption=True, ai=_ai) if pending else ""
                 for mkey, kind, url in pending:
                     ok, info = send_media(token, chat_id, url, cap, kind)
                     if ok:
@@ -646,11 +702,15 @@ class TaskRunner:
                     sent_ok = False  # 整条一个都没发出去 → 下次重试
             content = build_content(links, t)
             if content and (t.get("ai_comment") or (t.get("ad_text") or "").strip()):
-                extra = compose_caption(m["text"], t)
+                extra = compose_caption(m["text"], t, ai=_ai)
                 if extra:
-                    content = content + "\n\n" + extra
+                    content = esc_text(content) + "\n\n" + extra
+                else:
+                    content = esc_text(content)
+            elif content:
+                content = esc_text(content)
             if content:
-                ok, info = send_message(token, chat_id, content)
+                ok, info = send_message_html(token, chat_id, content)
                 if ok:
                     sent_ok = True
                     log.info("[%s] 已推送 post=%s (%d 链接)", self.task_id, pid, len(links))
