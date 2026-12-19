@@ -509,6 +509,7 @@ def send_media(token, chat_id, url, caption, kind):
 
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
 _AD_RE = re.compile(r"\[([^\[\]\n]+)\]\(\s*(https?://[^\s)]+)\s*\)")
 # 裸链接：Markdown 链接之外的 http(s)，吃掉中文全角/半角括号包围写法
 _URL_RE = re.compile(r"\(?(https?://[^\s()<>\u4e00-\u9fff]+)\)?")
