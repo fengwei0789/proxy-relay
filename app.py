@@ -1061,6 +1061,24 @@ def handle_sub_callback(token, task, cb):
 
 
 # ---------------- 轮询 ----------------
+def _owns_bot_polling(t):
+    """同一个 bot 可能被多行任务共用：只让「打开投稿开关的第一行」去拉 bot 更新（getUpdates 全局唯一，
+    多行都拉会互相抢消息、把投稿丢给错的任务 → 发错群）。都没开投稿时，退回第一行用同一个 bot 的任务。"""
+    tk = (t or {}).get("bot_token") or ENV_TOKEN
+    if not tk:
+        return False
+    try:
+        tasks = load_config().get("tasks") or []
+    except Exception:
+        return True
+    same = [x for x in tasks if (x.get("bot_token") or ENV_TOKEN) == tk]
+    if not same:
+        return True
+    with_sub = [x for x in same if x.get("submission_enabled")]
+    owner = (with_sub or same)[0]
+    return owner.get("id") == (t or {}).get("id")
+
+
 class TaskRunner:
     def __init__(self, task_id):
         self.task_id = task_id
@@ -1097,8 +1115,8 @@ class TaskRunner:
         token = t.get("bot_token") or ENV_TOKEN
         chat_id = t.get("target_chat_id") or ENV_CHAT_ID
         source = t.get("source_channel") or ENV_SOURCE
-        if token:
-            # bot 私聊命令（/id 查询），在转发逻辑之前先处理
+        if token and _owns_bot_polling(t):
+            # bot 私聊命令（/id 查询）与投稿，在转发逻辑之前先处理
             key = hashlib.sha1(token.encode()).hexdigest()[:12]
             st = load_state()
             if not st.get("_menu_" + key):
