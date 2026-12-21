@@ -645,7 +645,7 @@ SUB_HELP = ("投稿用法：\n"
             "直接把要发布的内容（文字 / 图片 / 视频 / 链接）发给小喵，\n"
             "小喵会转给管理员审核，通过后发到频道。\n"
             "/submit 提交审核，/status 看草稿，/cancel 取消当前投稿。\n"
-            "（投稿人的名字会显示为「投稿：@username」）")
+            "默认实名发「投稿：@你的用户名」；/anon 切换匿名，匿名则发「匿名投稿」。")
 
 
 def load_subs():
@@ -765,9 +765,15 @@ def _submit_for_review(token, task, subs, sid):
     kb = {"inline_keyboard": [[
         {"text": "✅ 发布", "callback_data": "sub:pub:" + sid},
         {"text": "❌ 拒绝", "callback_data": "sub:rej:" + sid},
+        {"text": ("🔁 改成实名" if s.get("anonymous") else "🔁 改成匿名"),
+         "callback_data": "sub:anon:" + sid},
     ]]}
     r = tg_post(token, "sendMessage",
-                {"chat_id": admin, "text": "【新投稿】%s\n\n%s" % (sid, _preview_text(s)),
+                {"chat_id": admin,
+                 "text": "【新投稿】%s\n%s\n\n%s" % (
+                     sid,
+                     "投稿方式：匿名（发布为「匿名投稿」）" if s.get("anonymous") else "投稿方式：实名（发布带「投稿：@用户名」）",
+                     _preview_text(s)),
                  "disable_web_page_preview": True, "reply_markup": kb})
     ok = bool(r.get("ok"))
     if ok:
@@ -830,7 +836,7 @@ def handle_submission(token, task, chat_id, text, msg):
         if body:
             sid = sid or _sub_next_id(subs)
             s = s or {"id": sid, "from": _who(msg), "items": [], "status": "draft",
-                      "created_at": time.time(), "task_id": t.get("id")}
+                      "anonymous": False, "created_at": time.time(), "task_id": t.get("id")}
             s["items"].append({"kind": "text", "text": body, "ts": time.time()})
             subs[sid] = s
         if not s or not s.get("items"):
@@ -841,6 +847,26 @@ def handle_submission(token, task, chat_id, text, msg):
             save_subs(subs)
             return True
         _submit_for_review(token, task, subs, sid)
+        return True
+
+    if cmd in ("/anon", "/anonymous"):
+        subs = load_subs()
+        sid, s = _sub_for_user(subs, uid)
+        if sid and s.get("status") == "pending":
+            send_message(token, chat_id, "这条已经送审了，等管理员审核；要改匿名请等审核后重新投稿。")
+            return True
+        if not s:
+            # 还没有草稿：建一个空草稿，只记匿名标记
+            sid = _sub_next_id(subs)
+            s = {"id": sid, "from": _who(msg), "items": [], "status": "draft",
+                 "anonymous": False, "created_at": time.time(), "task_id": t.get("id")}
+            subs[sid] = s
+        s["anonymous"] = not bool(s.get("anonymous"))
+        subs[sid] = s
+        save_subs(subs)
+        send_message(token, chat_id,
+                     "已切换为匿名：发布时显示「匿名投稿」，不会带你的名字。" if s.get("anonymous")
+                     else "已切换为实名：发布时会带「投稿：@你的用户名」。")
         return True
 
     if cmd in ("/start", "/help"):
@@ -855,7 +881,7 @@ def handle_submission(token, task, chat_id, text, msg):
     if not sid:
         sid = _sub_next_id(subs)
         s = {"id": sid, "from": _who(msg), "items": [], "status": "draft",
-             "created_at": time.time(), "task_id": t.get("id")}
+             "anonymous": False, "created_at": time.time(), "task_id": t.get("id")}
         subs[sid] = s
     if media:
         kind, fid, magik = media
@@ -882,7 +908,7 @@ def handle_submission(token, task, chat_id, text, msg):
 def handle_sub_callback(token, task, cb):
     """处理「发布 / 拒绝」inline 回调。返回 True 表示已处理。"""
     data = cb.get("data") or ""
-    m = re.match(r"^sub:(pub|rej):(.+)$", data)
+    m = re.match(r"^sub:(pub|rej|anon):(.+)$", data)
     if not m:
         return False
     action, sid = m.group(1), m.group(2)
@@ -896,6 +922,33 @@ def handle_sub_callback(token, task, cb):
     if s.get("status") == "published":
         tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已经发布过了"})
         return True
+    if action == "anon":
+        if s.get("status") == "published":
+            tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已经发布，改不了匿名了"})
+            return True
+        s["anonymous"] = not bool(s.get("anonymous"))
+        subs[sid] = s
+        save_subs(subs)
+        # 重新发一条带按钮的预览，按钮文字跟着变
+        admin = str((task or {}).get("submission_admin") or "").strip()
+        if admin:
+            kb = {"inline_keyboard": [[
+                {"text": "✅ 发布", "callback_data": "sub:pub:" + sid},
+                {"text": "❌ 拒绝", "callback_data": "sub:rej:" + sid},
+                {"text": ("🔁 改成实名" if s.get("anonymous") else "🔁 改成匿名"),
+                 "callback_data": "sub:anon:" + sid},
+            ]]}
+            tg_post(token, "sendMessage",
+                    {"chat_id": admin,
+                     "text": "【新投稿】%s\n%s\n\n%s" % (
+                         sid,
+                         "投稿方式：匿名（发布为「匿名投稿」）" if s.get("anonymous") else "投稿方式：实名（发布带「投稿：@用户名」）",
+                         _preview_text(s)),
+                     "disable_web_page_preview": True, "reply_markup": kb})
+        tg_post(token, "answerCallbackQuery",
+                {"callback_query_id": cb_id,
+                 "text": "已改为匿名" if s.get("anonymous") else "已改为实名"})
+        return True
     if action == "rej":
         s["status"] = "rejected"
         subs[sid] = s
@@ -905,7 +958,12 @@ def handle_sub_callback(token, task, cb):
             send_message(token, s["from"]["chat_id"], "你的投稿 %s 未通过审核，可以修改后重新投稿。" % sid)
         return True
 
-    attr = "投稿：" + ((s.get("from") or {}).get("label") or "匿名")
+    if s.get("anonymous"):
+        attr = "匿名投稿"
+    else:
+        who = (s.get("from") or {}).get("label") or ""
+        # 非匿名：有 @username 就 @ 他，没有就写名字
+        attr = ("投稿：" + who) if who.startswith("@") else ("投稿：" + (who or "匿名"))
     ok_any = False
     for it in s.get("items") or []:
         if it.get("kind") == "text":
