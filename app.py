@@ -417,7 +417,8 @@ def parse_rich(page_html):
             continue
         pid = int(m.group(2))
         u = html.unescape(b)
-        links = list(dict.fromkeys(x for x in re.findall(r'href="(https?://t\.me/proxy\?[^"]+)"', u)))
+        # 源频道页面里的 href 是 &amp;amp;（双重转义），u 已 unescape 一次，这里再解一次，否则出站变 &amp;amp;
+        links = list(dict.fromkeys(html.unescape(x) for x in re.findall(r'href="(https?://t\.me/proxy\?[^"]+)"', u)))
         videos = []
         for v in VIDEO_RE.findall(u):
             v = html.unescape(v)
