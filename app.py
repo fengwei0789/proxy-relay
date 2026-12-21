@@ -641,11 +641,12 @@ SUB_FILE = DATA_DIR / "submissions.json"
 SUB_LOCK = threading.Lock()
 SUB_PREFIX = "SUBM"
 
-SUB_HELP = ("投稿用法：\n"
-            "直接把要发布的内容（文字 / 图片 / 视频 / 链接）发给小喵，\n"
-            "小喵会转给管理员审核，通过后发到频道。\n"
-            "/submit 提交审核，/status 看草稿，/cancel 取消当前投稿。\n"
-            "默认实名发「投稿：@你的用户名」；/anon 切换匿名，匿名则发「匿名投稿」。")
+SUB_HELP = ("投稿怎么玩：\n"
+            "① 把要发的文字 / 图片 / 视频 / 链接直接发给我\n"
+            "② 点下面的「📤 提交审核」\n"
+            "③ 管理员通过后就会发出去\n\n"
+            "默认带你的 @用户名；想匿名就点「🕶 匿名投稿」，发布时只写「匿名投稿」。\n"
+            "命令也能用：/submit 提交 · /status 看草稿 · /cancel 取消 · /anon 切换匿名")
 
 
 def load_subs():
@@ -791,6 +792,54 @@ def _submit_for_review(token, task, subs, sid):
     return ok
 
 
+SUB_KEYBOARD = {
+    "keyboard": [
+        [{"text": "📤 提交审核"}, {"text": "📝 看我的草稿"}],
+        [{"text": "🕶 匿名投稿"}, {"text": "❌ 取消投稿"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+SUB_MENU = [
+    {"command": "submit", "description": "提交当前草稿给管理员审核"},
+    {"command": "status", "description": "查看我的草稿"},
+    {"command": "anon", "description": "切换匿名 / 实名"},
+    {"command": "cancel", "description": "取消当前投稿"},
+    {"command": "id", "description": "查频道或用户 ID"},
+    {"command": "help", "description": "投稿用法"},
+]
+
+_BTN_ALIAS = {
+    "📤 提交审核": "/submit",
+    "📝 看我的草稿": "/status",
+    "🕶 匿名投稿": "/anon",
+    "❌ 取消投稿": "/cancel",
+}
+
+
+def set_my_commands(token):
+    """给 bot 设置菜单按钮（/ 列表）。失败只记日志，不影响主流程。"""
+    try:
+        r = tg_post(token, "setMyCommands", {"commands": SUB_MENU})
+        if not r.get("ok"):
+            log.warning("setMyCommands 失败: %s", r.get("description"))
+        return bool(r.get("ok"))
+    except Exception as e:
+        log.warning("setMyCommands 异常: %s", e)
+        return False
+
+
+def _kb_msg(token, chat_id, text):
+    """投稿相关的回复统一带常驻键盘，点按钮就行，不用背命令。"""
+    try:
+        return tg_post(token, "sendMessage",
+                       {"chat_id": chat_id, "text": text, "reply_markup": SUB_KEYBOARD})
+    except Exception as e:
+        log.warning("sendMessage(键盘) 异常: %s", e)
+        return {"ok": False, "description": str(e)}
+
+
 def handle_submission(token, task, chat_id, text, msg):
     """处理一条私聊消息。返回 True 表示被投稿逻辑消费，不再走 /id 等逻辑。"""
     t = task or {}
@@ -801,6 +850,9 @@ def handle_submission(token, task, chat_id, text, msg):
     if (msg.get("from") or {}).get("is_bot"):
         return False
     raw = (text or "").strip()
+    # 常驻键盘按钮的文字 → 对应的命令
+    if raw in _BTN_ALIAS:
+        raw = _BTN_ALIAS[raw]
     f = msg.get("from") or {}
     uid = f.get("id")
     cmd = ""
@@ -814,18 +866,18 @@ def handle_submission(token, task, chat_id, text, msg):
         if sid:
             subs.pop(sid, None)
             save_subs(subs)
-            send_message(token, chat_id, "已取消当前投稿，之前发的内容作废。")
+            _kb_msg(token, chat_id, "已取消当前投稿，之前发的内容作废。")
         else:
-            send_message(token, chat_id, "你现在没有进行中的投稿。")
+            _kb_msg(token, chat_id, "你现在没有进行中的投稿。")
         return True
 
     if cmd == "/status":
         subs = load_subs()
         sid, s = _sub_for_user(subs, uid)
         if not sid:
-            send_message(token, chat_id, "你当前没有进行中的投稿。直接发内容就能开始。")
+            _kb_msg(token, chat_id, "你当前没有进行中的投稿。直接发内容就能开始。")
         else:
-            send_message(token, chat_id, "草稿 %s：已收 %d 条内容。发送 /submit 提交审核。"
+            _kb_msg(token, chat_id, "草稿 %s：已收 %d 条内容。发送 /submit 提交审核。"
                          % (sid, len(s.get("items") or [])))
         return True
 
@@ -841,9 +893,9 @@ def handle_submission(token, task, chat_id, text, msg):
             subs[sid] = s
         if not s or not s.get("items"):
             if s is not None:
-                send_message(token, chat_id, "草稿 %s 里还没有内容，先发文字/图片/视频，再 /submit。" % sid)
+                _kb_msg(token, chat_id, "草稿 %s 里还没有内容，先发文字/图片/视频，再 /submit。" % sid)
             else:
-                send_message(token, chat_id, SUB_HELP)
+                _kb_msg(token, chat_id, SUB_HELP)
             save_subs(subs)
             return True
         _submit_for_review(token, task, subs, sid)
@@ -853,7 +905,7 @@ def handle_submission(token, task, chat_id, text, msg):
         subs = load_subs()
         sid, s = _sub_for_user(subs, uid)
         if sid and s.get("status") == "pending":
-            send_message(token, chat_id, "这条已经送审了，等管理员审核；要改匿名请等审核后重新投稿。")
+            _kb_msg(token, chat_id, "这条已经送审了，等管理员审核；要改匿名请等审核后重新投稿。")
             return True
         if not s:
             # 还没有草稿：建一个空草稿，只记匿名标记
@@ -864,13 +916,13 @@ def handle_submission(token, task, chat_id, text, msg):
         s["anonymous"] = not bool(s.get("anonymous"))
         subs[sid] = s
         save_subs(subs)
-        send_message(token, chat_id,
+        _kb_msg(token, chat_id,
                      "已切换为匿名：发布时显示「匿名投稿」，不会带你的名字。" if s.get("anonymous")
                      else "已切换为实名：发布时会带「投稿：@你的用户名」。")
         return True
 
     if cmd in ("/start", "/help"):
-        send_message(token, chat_id, SUB_HELP)
+        _kb_msg(token, chat_id, SUB_HELP)
         return True
 
     media = _msg_media(msg)
@@ -899,7 +951,7 @@ def handle_submission(token, task, chat_id, text, msg):
     s["updated_at"] = time.time()
     subs[sid] = s
     save_subs(subs)
-    send_message(token, chat_id,
+    _kb_msg(token, chat_id,
                  "已收到第 %d 条内容（编号 %s）。继续发，或 /submit 提交审核，/cancel 取消。"
                  % (len(s["items"]), sid))
     return True
@@ -1033,6 +1085,10 @@ class TaskRunner:
             # bot 私聊命令（/id 查询），在转发逻辑之前先处理
             key = hashlib.sha1(token.encode()).hexdigest()[:12]
             st = load_state()
+            if not st.get("_menu_" + key):
+                if set_my_commands(token):
+                    st["_menu_" + key] = 1
+                    save_state(st)
             off = int(st.get("_upd_" + key) or 0)
             new_off = poll_commands(token, off, t)
             if new_off != off:
