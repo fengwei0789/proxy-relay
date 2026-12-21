@@ -756,6 +756,11 @@ def _submit_for_review(token, task, subs, sid):
     admin = str((task or {}).get("submission_admin") or "").strip()
     if not admin:
         log.warning("投稿 %s 未配置审核人 submission_admin，暂存草稿", sid)
+        src = (s.get("from") or {}).get("chat_id")
+        if src:
+            send_message(token, src,
+                         "管理员还没配好审核人（后台任务里「2.5 投稿人功能」的审核人 chat_id 没填/没保存，或这行任务没打开投稿开关），"
+                         "这条先存着，不丢。")
         return False
     s["status"] = "pending"
     s["submitted_at"] = time.time()
