@@ -272,7 +272,18 @@ def handle_chat_id_query(token, chat_id, text, msg=None):
     msg = msg or {}
     q = parse_id_query(raw)
     if not q:
-        # 没带参数：优先看是不是在回复一条转发来的消息
+        # 没带参数：先报发消息的人自己的 ID（/id 最常见的用法就是查自己），
+        # 再顺带看是不是在回复一条转发来的消息
+        f = msg.get("from") or {}
+        if f.get("id"):
+            uid = f["id"]
+            info = "你的 ID：<code>%s</code>" % uid
+            if f.get("username"):
+                info += "（@%s）" % f["username"]
+            if (msg.get("chat") or {}).get("type") != "private":
+                info += "\n当前群 ID：<code>%s</code>" % chat_id
+            send_message_html(token, chat_id, info)
+            return True
         rep = msg.get("reply_to_message") or {}
         ch = _fwd_chat(msg) or _fwd_chat(rep)
         if ch:
