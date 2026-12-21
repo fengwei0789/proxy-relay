@@ -64,6 +64,8 @@ TASK_DEFAULTS = {
     "llm_key": "",
     "llm_model": "gpt-4o-mini",
     "ad_text": "",
+    "submission_enabled": False,
+    "submission_admin": "",
 }
 
 
@@ -294,11 +296,12 @@ def handle_chat_id_query(token, chat_id, text, msg=None):
     return True
 
 
-def poll_commands(token, offset):
-    """拉一次 bot 私聊/群消息，返回新的 offset。"""
+def poll_commands(token, offset, task=None):
+    """拉一次 bot 私聊/群消息，返回新的 offset。task 给了就顺便处理投稿和审核按钮。"""
     try:
         r = tg_get(token, "getUpdates",
-                   {"offset": offset, "timeout": 0, "allowed_updates": json.dumps(["message"])})
+                   {"offset": offset, "timeout": 0,
+                    "allowed_updates": json.dumps(["message", "callback_query"])})
     except Exception as e:
         log.warning("getUpdates 异常: %s", e)
         return offset
@@ -306,12 +309,24 @@ def poll_commands(token, offset):
         return offset
     for u in r.get("result") or []:
         offset = max(offset, int(u.get("update_id") or 0) + 1)
+        cb = u.get("callback_query")
+        if cb:
+            try:
+                handle_sub_callback(token, task, cb)
+            except Exception as e:
+                log.warning("处理投稿按钮失败: %s", e)
+            continue
         msg = u.get("message") or u.get("channel_post") or {}
         chat = msg.get("chat") or {}
         cid = chat.get("id")
         text = msg.get("text") or msg.get("caption") or ""
         if cid is None:
             continue
+        try:
+            if handle_submission(token, task, cid, text, msg):
+                continue
+        except Exception as e:
+            log.warning("处理投稿失败: %s", e)
         if not text and _fwd_chat(msg) and not msg.get("forward_from_origin_only"):
             # 直接转发一条消息过来（无文字）→ 查它的来源 ID
             try:
@@ -621,6 +636,301 @@ def compose_caption(original, t, is_caption=False, ai=None):
     return "\n\n".join(p for p in (orig_html, ai_part, ad_html) if p)
 
 
+# ---------------- 投稿人（投稿箱） ----------------
+SUB_FILE = DATA_DIR / "submissions.json"
+SUB_LOCK = threading.Lock()
+SUB_PREFIX = "SUBM"
+
+SUB_HELP = ("投稿用法：\n"
+            "直接把要发布的内容（文字 / 图片 / 视频 / 链接）发给小喵，\n"
+            "小喵会转给管理员审核，通过后发到频道。\n"
+            "/submit 提交审核，/status 看草稿，/cancel 取消当前投稿。\n"
+            "（投稿人的名字会显示为「投稿：@username」）")
+
+
+def load_subs():
+    subs = load_json(SUB_FILE, {})
+    return subs if isinstance(subs, dict) else {}
+
+
+def save_subs(subs):
+    with SUB_LOCK:
+        save_json(SUB_FILE, subs)
+
+
+def _sub_next_id(subs):
+    """投稿编号 SUBM0001，同时用作 inline 回调的 payload。"""
+    n = 1
+    for k in subs:
+        if str(k).startswith(SUB_PREFIX):
+            try:
+                n = max(n, int(str(k)[len(SUB_PREFIX):]) + 1)
+            except Exception:
+                pass
+    return "%s%04d" % (SUB_PREFIX, n)
+
+
+def _who(msg):
+    """投稿人身份：@username 优先，其次姓名，最后数字 id。"""
+    f = msg.get("from") or {}
+    uid = f.get("id")
+    uname = f.get("username") or ""
+    name = (" ".join(x for x in (f.get("first_name"), f.get("last_name")) if x) or "").strip()
+    return {"id": uid, "username": uname, "name": name,
+            "chat_id": (msg.get("chat") or {}).get("id"),
+            "label": ("@" + uname) if uname else (name or str(uid or "未知"))}
+
+
+def _msg_media(msg):
+    """取消息里的媒体：返回 (kind, file_id, unique_key) 或 None。kind: photo / video"""
+    photos = msg.get("photo")
+    if photos:
+        best = max(photos, key=lambda p: (p.get("width") or 0) * (p.get("height") or 0))
+        return "photo", best.get("file_id"), "ph_%s" % (best.get("file_unique_id") or best.get("file_id") or "")
+    for k in ("video", "animation"):
+        v = msg.get(k)
+        if v:
+            return "video", v.get("file_id"), "vd_%s" % (v.get("file_unique_id") or v.get("file_id") or "")
+    doc = msg.get("document")
+    if doc and (doc.get("mime_type") or "").lower().startswith("video/"):
+        return "video", doc.get("file_id"), "dm_%s" % (doc.get("file_unique_id") or doc.get("file_id") or "")
+    return None
+
+
+def _sub_for_user(subs, uid):
+    """该用户正在攒的那条草稿投稿。"""
+    for sid, s in subs.items():
+        if s.get("status") == "draft" and (s.get("from") or {}).get("id") == uid:
+            return sid, s
+    return None, None
+
+
+def _send_file_id(token, chat_id, file_id, kind, caption):
+    """用 file_id 直接发媒体（不用重新上传）。"""
+    method = "sendVideo" if kind == "video" else "sendPhoto"
+    field = "video" if kind == "video" else "photo"
+    payload = {"chat_id": chat_id, "parse_mode": "HTML", field: file_id}
+    if caption:
+        payload["caption"] = caption[:1024]
+    try:
+        r = requests.post("https://api.telegram.org/bot%s/%s" % (token, method),
+                          data=payload, timeout=120).json()
+        if not r.get("ok") and caption and "parse" in (r.get("description") or "").lower():
+            payload = {"chat_id": chat_id, "caption": _TAG_RE.sub("", caption)[:1024], field: file_id}
+            r = requests.post("https://api.telegram.org/bot%s/%s" % (token, method),
+                              data=payload, timeout=120).json()
+        return bool(r.get("ok")), (r.get("description") or r)
+    except Exception as e:
+        return False, str(e)
+
+
+def _preview_text(s):
+    lines = ["投稿人：%s" % (s.get("from") or {}).get("label", "?")]
+    for i, it in enumerate(s.get("items") or [], 1):
+        if it.get("kind") == "text":
+            lines.append("%d. [文字] %s" % (i, (it.get("text") or "")[:200]))
+        else:
+            cap = (it.get("caption") or "")[:100]
+            lines.append("%d. [%s]%s" % (i, "图片" if it.get("kind") == "photo" else "视频",
+                                         (" " + cap) if cap else ""))
+    return "\n".join(lines)[:3500]
+
+
+def _submit_for_review(token, task, subs, sid):
+    """把草稿送审：先把媒体转发给管理员，再发一条带 发布/拒绝 按钮的摘要。"""
+    s = subs.get(sid)
+    if not s:
+        return False
+    admin = str((task or {}).get("submission_admin") or "").strip()
+    if not admin:
+        log.warning("投稿 %s 未配置审核人 submission_admin，暂存草稿", sid)
+        return False
+    s["status"] = "pending"
+    s["submitted_at"] = time.time()
+    subs[sid] = s
+    save_subs(subs)
+    for it in s.get("items") or []:
+        if it.get("file_id"):
+            method = "sendVideo" if it.get("kind") == "video" else "sendPhoto"
+            field = "video" if it.get("kind") == "video" else "photo"
+            payload = {"chat_id": admin, field: it["file_id"]}
+            cap = (it.get("caption") or "").strip()
+            if cap:
+                payload["caption"] = cap[:1024]
+            try:
+                requests.post("https://api.telegram.org/bot%s/%s" % (token, method),
+                              data=payload, timeout=120)
+            except Exception as e:
+                log.warning("投稿 %s 媒体转发管理员失败: %s", sid, e)
+    kb = {"inline_keyboard": [[
+        {"text": "✅ 发布", "callback_data": "sub:pub:" + sid},
+        {"text": "❌ 拒绝", "callback_data": "sub:rej:" + sid},
+    ]]}
+    r = tg_post(token, "sendMessage",
+                {"chat_id": admin, "text": "【新投稿】%s\n\n%s" % (sid, _preview_text(s)),
+                 "disable_web_page_preview": True, "reply_markup": kb})
+    ok = bool(r.get("ok"))
+    if ok:
+        log.info("投稿 %s 已送审 → %s", sid, admin)
+    else:
+        log.warning("投稿 %s 送审失败: %s", sid, r.get("description"))
+        s["status"] = "draft"
+        subs[sid] = s
+        save_subs(subs)
+    src_chat = (s.get("from") or {}).get("chat_id")
+    if src_chat:
+        send_message(token, src_chat,
+                     "投稿 %s 已送出，等管理员审核。" % sid if ok
+                     else "投稿 %s 送到一半失败了，稍后再 /submit 试一次。" % sid)
+    return ok
+
+
+def handle_submission(token, task, chat_id, text, msg):
+    """处理一条私聊消息。返回 True 表示被投稿逻辑消费，不再走 /id 等逻辑。"""
+    t = task or {}
+    if not t.get("submission_enabled"):
+        return False
+    if (msg.get("chat") or {}).get("type") != "private":
+        return False
+    if (msg.get("from") or {}).get("is_bot"):
+        return False
+    raw = (text or "").strip()
+    f = msg.get("from") or {}
+    uid = f.get("id")
+    cmd = ""
+    if raw.startswith("/"):
+        parts = raw.split()
+        cmd = parts[0].split("@")[0].lower() if parts else ""
+
+    if cmd == "/cancel":
+        subs = load_subs()
+        sid, s = _sub_for_user(subs, uid)
+        if sid:
+            subs.pop(sid, None)
+            save_subs(subs)
+            send_message(token, chat_id, "已取消当前投稿，之前发的内容作废。")
+        else:
+            send_message(token, chat_id, "你现在没有进行中的投稿。")
+        return True
+
+    if cmd == "/status":
+        subs = load_subs()
+        sid, s = _sub_for_user(subs, uid)
+        if not sid:
+            send_message(token, chat_id, "你当前没有进行中的投稿。直接发内容就能开始。")
+        else:
+            send_message(token, chat_id, "草稿 %s：已收 %d 条内容。发送 /submit 提交审核。"
+                         % (sid, len(s.get("items") or [])))
+        return True
+
+    if cmd == "/submit":
+        subs = load_subs()
+        sid, s = _sub_for_user(subs, uid)
+        body = raw[len("/submit"):].strip()
+        if body:
+            sid = sid or _sub_next_id(subs)
+            s = s or {"id": sid, "from": _who(msg), "items": [], "status": "draft",
+                      "created_at": time.time(), "task_id": t.get("id")}
+            s["items"].append({"kind": "text", "text": body, "ts": time.time()})
+            subs[sid] = s
+        if not s or not s.get("items"):
+            if s is not None:
+                send_message(token, chat_id, "草稿 %s 里还没有内容，先发文字/图片/视频，再 /submit。" % sid)
+            else:
+                send_message(token, chat_id, SUB_HELP)
+            save_subs(subs)
+            return True
+        _submit_for_review(token, task, subs, sid)
+        return True
+
+    if cmd in ("/start", "/help"):
+        send_message(token, chat_id, SUB_HELP)
+        return True
+
+    media = _msg_media(msg)
+    if not media and not raw:
+        return False
+    subs = load_subs()
+    sid, s = _sub_for_user(subs, uid)
+    if not sid:
+        sid = _sub_next_id(subs)
+        s = {"id": sid, "from": _who(msg), "items": [], "status": "draft",
+             "created_at": time.time(), "task_id": t.get("id")}
+        subs[sid] = s
+    if media:
+        kind, fid, magik = media
+        if any((i.get("file_id") == fid) or (i.get("magik") == magik) for i in s.get("items") or []):
+            return True
+        s["items"].append({"kind": kind, "file_id": fid, "magik": magik,
+                           "caption": (msg.get("caption") or "").strip(), "ts": time.time()})
+    else:
+        last = (s.get("items") or [None])[-1]
+        if last and last.get("kind") == "text" and time.time() - (last.get("ts") or 0) < 120:
+            last["text"] = (last.get("text") or "") + "\n" + raw
+            last["ts"] = time.time()
+        else:
+            s["items"].append({"kind": "text", "text": raw, "ts": time.time()})
+    s["updated_at"] = time.time()
+    subs[sid] = s
+    save_subs(subs)
+    send_message(token, chat_id,
+                 "已收到第 %d 条内容（编号 %s）。继续发，或 /submit 提交审核，/cancel 取消。"
+                 % (len(s["items"]), sid))
+    return True
+
+
+def handle_sub_callback(token, task, cb):
+    """处理「发布 / 拒绝」inline 回调。返回 True 表示已处理。"""
+    data = cb.get("data") or ""
+    m = re.match(r"^sub:(pub|rej):(.+)$", data)
+    if not m:
+        return False
+    action, sid = m.group(1), m.group(2)
+    subs = load_subs()
+    s = subs.get(sid)
+    chat_id = (task or {}).get("target_chat_id")
+    cb_id = cb.get("id")
+    if not s:
+        tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "投稿不存在"})
+        return True
+    if s.get("status") == "published":
+        tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已经发布过了"})
+        return True
+    if action == "rej":
+        s["status"] = "rejected"
+        subs[sid] = s
+        save_subs(subs)
+        tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "已拒绝"})
+        if (s.get("from") or {}).get("chat_id"):
+            send_message(token, s["from"]["chat_id"], "你的投稿 %s 未通过审核，可以修改后重新投稿。" % sid)
+        return True
+
+    attr = "投稿：" + ((s.get("from") or {}).get("label") or "匿名")
+    ok_any = False
+    for it in s.get("items") or []:
+        if it.get("kind") == "text":
+            body = linkify_esc(it.get("text") or "") + "\n\n" + esc_text(attr)
+            ok, info = send_message_html(token, chat_id, body)
+        else:
+            cap = linkify_esc(it.get("caption") or "")
+            cap = (cap + "\n\n" + esc_text(attr)) if cap else esc_text(attr)
+            ok, info = _send_file_id(token, chat_id, it.get("file_id"),
+                                     "video" if it.get("kind") == "video" else "photo", cap)
+        ok_any = ok_any or ok
+        if not ok:
+            log.warning("投稿 %s 发布失败: %s", sid, info)
+    if ok_any:
+        s["status"] = "published"
+        s["published_at"] = time.time()
+    subs[sid] = s
+    save_subs(subs)
+    tg_post(token, "answerCallbackQuery", {"callback_query_id": cb_id,
+                                           "text": "已发布" if ok_any else "发布失败"})
+    if ok_any and (s.get("from") or {}).get("chat_id"):
+        send_message(token, s["from"]["chat_id"], "你的投稿 %s 已发布，感谢投稿！" % sid)
+    return True
+
+
 # ---------------- 轮询 ----------------
 class TaskRunner:
     def __init__(self, task_id):
@@ -663,7 +973,7 @@ class TaskRunner:
             key = hashlib.sha1(token.encode()).hexdigest()[:12]
             st = load_state()
             off = int(st.get("_upd_" + key) or 0)
-            new_off = poll_commands(token, off)
+            new_off = poll_commands(token, off, t)
             if new_off != off:
                 st["_upd_" + key] = new_off
                 save_state(st)
@@ -1026,6 +1336,24 @@ def api_status(req: Request):
     return {"ok": True, "tasks": out, "username": get_auth()[0]}
 
 
+@app.get("/submissions")
+def page_submissions(req: Request):
+    if not is_logged_in(req):
+        return RedirectResponse("/login")
+    subs = load_subs()
+    rows = []
+    for sid, s in sorted(subs.items(), key=lambda kv: kv[1].get("updated_at") or 0, reverse=True):
+        st = {"draft": "草稿", "pending": "待审核", "published": "已发布", "rejected": "已拒绝"}.get(s.get("status"), s.get("status"))
+        who = (s.get("from") or {}).get("label", "?")
+        n = len(s.get("items") or [])
+        rows.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>" % (
+            esc(sid), esc(who), esc(str(st)), n))
+    body = "".join(rows) or '<tr><td colspan="4">还没有投稿</td></tr>'
+    return HTMLResponse("""<!doctype html><html><head><meta charset="utf-8"><title>投稿箱</title>
+<style>%s</style></head><body><header><h1>投稿箱</h1><div><a href="/">&larr; 返回</a></div></header>
+<main><div class="card"><table style="width:100%%;border-collapse:collapse"><tr><th style="text-align:left">编号</th><th style="text-align:left">投稿人</th><th style="text-align:left">状态</th><th style="text-align:left">条数</th></tr>%s</table></div></main></body></html>""" % (COMMON_CSS, body))
+
+
 @app.post("/api/password")
 async def api_password(req: Request):
     if not is_logged_in(req):
@@ -1090,6 +1418,7 @@ def render_console():
   </div>
   <div id="tasks">加载中...</div>
 </div>
+<div class="card"><h2>投稿箱</h2><div class="status"><a href="/submissions">查看投稿列表 →</a>（投稿人私聊 bot 的内容都在这里）</div></div>
 <div class="card"><h2>修改后台密码</h2>
 <div class="row">
 <div><label>当前密码</label><input type="password" id="old_password"></div>
@@ -1141,6 +1470,7 @@ def render_task_editor(task_id):
     chk2 = "checked" if c.get("dedupe") else ""
     chk3 = "checked" if c.get("forward_media") else ""
     chk4 = "checked" if c.get("ai_comment") else ""
+    chk5 = "checked" if c.get("submission_enabled") else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{e(title)} - Proxy Relay</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>{COMMON_CSS}</style></head><body>
@@ -1182,6 +1512,12 @@ def render_task_editor(task_id):
 </div>
 </div>
 
+<div class="card"><h2>2.5 投稿人功能</h2>
+<div class="chk"><input type="checkbox" id="submission_enabled" {chk5}><label style="margin:0">启用投稿（别人私聊这个 bot 发内容 → 送给你审核 → 点按钮发布到目标群）</label></div>
+<label>审核人 chat_id（接收投稿并点「发布/拒绝」的人，填自己的数字 ID）</label><input type="text" id="submission_admin" value="{e(c.get('submission_admin'))}" placeholder="123456789">
+<div class="status">投稿人私聊发送文字/图片/视频 → 发 <b>/submit</b> 提交 → 审核人收到带按钮的预览 → 点「发布」后原样发到目标群，末尾加「投稿：@username」。</div>
+</div>
+
 <div class="card"><h2>3. 操作</h2>
 <div class="btns">
 <button onclick="save()">保存</button>
@@ -1201,7 +1537,7 @@ def render_task_editor(task_id):
 const TID=document.getElementById('task_id').value;
 document.getElementById('delbtn').style.display=TID?'inline-block':'none';
 const COLS=['name','source_channel','bot_token','target_chat_id','poll_interval','max_links_per_msg','max_age_days',
-            'forward_enabled','dedupe','forward_media','ai_comment','llm_base','llm_model','llm_key','ai_prompt','ad_text','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
+            'forward_enabled','dedupe','forward_media','ai_comment','llm_base','llm_model','llm_key','ai_prompt','ad_text','submission_enabled','submission_admin','header_text','footer_text','prefix_link','filter_regex','exclude_regex'];
 async function post(u,b){{const r=await fetch(u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(b||{{}})}});return r.json()}}
 function val(id){{const el=document.getElementById(id);if(!el)return '';return el.type==='checkbox'?el.checked:(el.type==='number'?parseInt(el.value||0):el.value)}}
 function collect(){{const o={{}};if(TID)o.id=TID;for(const k of COLS)o[k]=val(k);return o}}
