@@ -962,16 +962,19 @@ def handle_sub_callback(token, task, cb):
         attr = "匿名投稿"
     else:
         who = (s.get("from") or {}).get("label") or ""
-        # 非匿名：有 @username 就 @ 他，没有就写名字
-        attr = ("投稿：" + who) if who.startswith("@") else ("投稿：" + (who or "匿名"))
+        # 非匿名：@投稿人本人（投稿人的 username，不是审核人/我）
+        if who.startswith("@"):
+            attr = "投稿：<a href=\"https://t.me/%s\">%s</a>" % (who[1:], who)
+        else:
+            attr = "投稿：" + (who or "匿名")
     ok_any = False
     for it in s.get("items") or []:
         if it.get("kind") == "text":
-            body = linkify_esc(it.get("text") or "") + "\n\n" + esc_text(attr)
+            body = linkify_esc(it.get("text") or "") + "\n\n" + attr
             ok, info = send_message_html(token, chat_id, body)
         else:
             cap = linkify_esc(it.get("caption") or "")
-            cap = (cap + "\n\n" + esc_text(attr)) if cap else esc_text(attr)
+            cap = (cap + "\n\n" + attr) if cap else attr
             ok, info = _send_file_id(token, chat_id, it.get("file_id"),
                                      "video" if it.get("kind") == "video" else "photo", cap)
         ok_any = ok_any or ok
