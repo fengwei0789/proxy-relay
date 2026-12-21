@@ -464,31 +464,6 @@ def download_media(url, max_bytes=None):
     return bytes(buf), len(buf)
 
 
-def _split_html_chunks(html_text, limit=4096):
-    """把超长 HTML 正文按行切成 <=limit 的多段（保持 <a> 标签不被切断）。"""
-    if len(html_text) <= limit:
-        return [html_text]
-    chunks, cur, cur_len = [], [], 0
-    for line in html_text.split("\n"):
-        raw = line
-        if cur_len + len(raw) + 1 > limit and cur:
-            chunks.append("\n".join(cur))
-            cur, cur_len = [], 0
-        cur.append(raw)
-        cur_len += len(raw) + 1
-    if cur:
-        chunks.append("\n".join(cur))
-    # 极端情况：单行本身超限 → 按字符硬切
-    out = []
-    for c in chunks:
-        while len(c) > limit:
-            out.append(c[:limit])
-            c = c[limit:]
-        if c:
-            out.append(c)
-    return out or [html_text[:limit]]
-
-
 def send_message_html(token, chat_id, text):
     """发 HTML 正文消息；HTML 被 Telegram 拒绝时退回纯文本再试一次。"""
     r = tg_post(token, "sendMessage",
@@ -760,19 +735,14 @@ class TaskRunner:
             elif content:
                 content = linkify_esc(content)
             if content:
-                # Telegram 单条消息上限 4096 字符；超长按行拆成多条连续发送，不丢链接
-                chunks = _split_html_chunks(content, 4096)
-                ok_all = True
-                for chunk in chunks:
-                    ok, info = send_message_html(token, chat_id, chunk)
-                    if not ok:
-                        ok_all = False
-                        self.last_error = str(info)
-                        log.warning("[%s] 发送失败 post=%s: %s", self.task_id, pid, info)
-                        break
-                if ok_all:
+                # 与源频道一致：一条源帖 = 一条消息，不分条
+                ok, info = send_message_html(token, chat_id, content)
+                if ok:
                     sent_ok = True
-                    log.info("[%s] 已推送 post=%s (%d 链接, %d 条消息)", self.task_id, pid, len(links), len(chunks))
+                    log.info("[%s] 已推送 post=%s (%d 链接)", self.task_id, pid, len(links))
+                else:
+                    self.last_error = str(info)
+                    log.warning("[%s] 发送失败 post=%s: %s", self.task_id, pid, info)
             if sent_ok:
                 mine[str(pid)] = int(time.time())
                 changed = True
