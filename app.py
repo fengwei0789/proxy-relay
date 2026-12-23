@@ -810,6 +810,7 @@ def _submit_for_review(token, task, subs, sid):
 
 SUB_KEYBOARD = {
     "keyboard": [
+        [{"text": "📝 投稿"}],
         [{"text": "📤 提交审核"}, {"text": "📝 看我的草稿"}],
         [{"text": "🕶 匿名投稿"}, {"text": "❌ 取消投稿"}],
     ],
@@ -818,6 +819,7 @@ SUB_KEYBOARD = {
 }
 
 SUB_MENU = [
+    {"command": "post", "description": "投稿（发送你要投稿的内容）"},
     {"command": "submit", "description": "提交当前草稿给管理员审核"},
     {"command": "status", "description": "查看我的草稿"},
     {"command": "anon", "description": "切换匿名 / 实名"},
@@ -827,6 +829,7 @@ SUB_MENU = [
 ]
 
 _BTN_ALIAS = {
+    "📝 投稿": "/post",
     "📤 提交审核": "/submit",
     "📝 看我的草稿": "/status",
     "🕶 匿名投稿": "/anon",
@@ -875,6 +878,15 @@ def handle_submission(token, task, chat_id, text, msg):
     if raw.startswith("/"):
         parts = raw.split()
         cmd = parts[0].split("@")[0].lower() if parts else ""
+
+    # 其他 bot 命令（/id、/help 之类）不是投稿内容，交还给下层命令处理
+    if cmd and cmd not in ("/cancel", "/status", "/submit", "/anon", "/anonymous",
+                           "/post", "/tougao", "/start", "/help"):
+        return False
+
+    if cmd in ("/post", "/tougao"):
+        _kb_msg(token, chat_id, "请发送你要投稿的内容（文字 / 图片 / 视频 / 链接），发完再点「📤 提交审核」。")
+        return True
 
     if cmd == "/cancel":
         subs = load_subs()
